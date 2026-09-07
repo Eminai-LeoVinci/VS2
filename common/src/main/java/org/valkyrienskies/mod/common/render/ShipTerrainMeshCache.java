@@ -102,7 +102,13 @@ import org.valkyrienskies.mod.mixin.accessors.client.render.RenderTypeAccessor;
  * with no shaderpack (before the shared-buffer flush draws ship translucent mid-features), at TAIL under
  * a shaderpack (after Iris binds its gbuffer target). Translucent (glass,
  * water) always uses the immediate re-emit path, since it needs vanilla's per-frame back-to-front sort
- * to blend correctly.
+ * to blend correctly. With no shaderpack that re-emit is DEFERRED until after the world's translucent
+ * pass (see {@link #flushDeferredTranslucent}): flushed mid-features it lands before world water and
+ * writes depth, so the sea behind a ship window was depth-rejected and a glass hull over deep water
+ * showed the dark sea floor with no water in front of it. Iris reorders those buffers after terrain
+ * water itself, which is why the xray never appeared under a shaderpack. (Verified 2026-09-07: the
+ * unfixed build, and July's, drew the sea floor through a glass raft without shaders; with the deferral
+ * the sea is back.)
  * <p>
  * The GPU path self-disables to the immediate path on any GPU error, and re-bakes automatically if the
  * vertex format changes (a shaderpack toggle). Sections outside the camera frustum are skipped entirely
@@ -194,6 +200,19 @@ public final class ShipTerrainMeshCache {
     // renderAll, so it draws the previous frame's queue (a 1-frame shadow lag).
     private boolean flushedMain;
     private boolean flushedShadow;
+
+    // Ship translucent (glass, water) held back this frame for flushDeferredTranslucent -- the pose each
+    // section was walked with plus its immediate-path meshes. Filled by renderAll with no shaderpack, drawn
+    // from MixinChunkSectionsToRender once the world's translucent group is done, emptied either way.
+    private final List<DeferredTranslucent> deferredTranslucent = new ArrayList<>();
+    private boolean frameDeferTranslucent;
+    // The deferred draw failed once: fall back to the mid-features flush for good (logged once).
+    private boolean deferTranslucentBroken;
+    // Own buffer source for the deferred draw; vanilla's has already been flushed by then.
+    private MultiBufferSource.BufferSource deferredBuffers;
+
+    private record DeferredTranslucent(PoseStack.Pose pose, List<Built> built) {
+    }
 
     // Whether this frame uses the persistent-GPU-buffer path at all (vs the immediate re-emit). True when
     // the GPU path is active (not in a post-error cooldown) and either no shaderpack is active (vanilla
@@ -624,8 +643,12 @@ public final class ShipTerrainMeshCache {
                         final PoseStack.Pose pose = scratchPose.last();
 
                         if (emitTranslucent) {
-                            for (final Built b : cached.built) {
-                                emit(bufferSource.getBuffer(b.type), pose, b);
+                            if (frameDeferTranslucent) {
+                                deferredTranslucent.add(new DeferredTranslucent(pose.copy(), cached.built));
+                            } else {
+                                for (final Built b : cached.built) {
+                                    emit(bufferSource.getBuffer(b.type), pose, b);
+                                }
                             }
                         }
                         // Solid/cutout: queue a GPU draw with this section's RAW ship pose. Copy it (scratchPose
@@ -655,6 +678,42 @@ public final class ShipTerrainMeshCache {
             LOGGER.error("Ship terrain mesh cache failed; using immediate per-block fallback for {} frames before retrying",
                 cacheCooldown, t);
             clear();
+        }
+    }
+
+    /**
+     * Draw the ship translucent geometry renderAll held back this frame (no shaderpack only). Called from
+     * MixinChunkSectionsToRender as the world's TRIPWIRE group starts, i.e. once the TRANSLUCENT group has
+     * been drawn and returned -- Sodium's chunk draw included. Pass ordering is the whole point: vanilla flushes the
+     * moving-block buffers mid-features, before the world's water, and translucent writes depth, so a
+     * ship window in front of the sea rejected every water fragment behind it and left the dark sea floor
+     * showing through the hull. Drawn here, the window blends over water that is already there. Ship glass
+     * seen THROUGH world water (a submerged hull from above the surface) now fails the depth test instead,
+     * which is the lesser artifact: a missing pane edge under water rather than a missing sea.
+     * <p>The meshes are emitted with the same camera-relative poses as the immediate path and drawn through
+     * the same render types, so RenderSystem's level-pass model-view and projection apply unchanged, and
+     * the batch is depth-sorted on upload exactly as vanilla's flush sorts it.
+     */
+    public void flushDeferredTranslucent() {
+        if (deferredTranslucent.isEmpty()) {
+            return;
+        }
+        try {
+            if (deferredBuffers == null) {
+                deferredBuffers = MultiBufferSource.immediate(new ByteBufferBuilder(INITIAL_BUFFER_BYTES));
+            }
+            for (final DeferredTranslucent item : deferredTranslucent) {
+                for (final Built b : item.built()) {
+                    emit(deferredBuffers.getBuffer(b.type), item.pose(), b);
+                }
+            }
+            deferredBuffers.endBatch();
+        } catch (final Throwable t) {
+            deferTranslucentBroken = true;
+            LOGGER.error("Deferred ship translucent draw failed; ship glass and water draw with the features again "
+                + "(sea behind a ship window may not show without a shaderpack)", t);
+        } finally {
+            deferredTranslucent.clear();
         }
     }
 
