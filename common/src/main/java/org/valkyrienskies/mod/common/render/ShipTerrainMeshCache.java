@@ -450,6 +450,11 @@ public final class ShipTerrainMeshCache {
             // landed after it and lost the depth test everywhere a translucent surface covered it. Drawing the
             // hull at HEAD restores the order the immediate path always had (2026-08-26).
             frameGpuEffective = frameIrisGpu || (gpuActive && !shadersOn);
+            // Without a shaderpack the ship's translucent meshes are held back and drawn after the world's
+            // water (MixinChunkSectionsToRender); under a shaderpack they go out with the features as before.
+            // Off for the session once the deferred draw failed.
+            frameDeferTranslucent = !shadersOn && !deferTranslucentBroken;
+            deferredTranslucent.clear();
             // Whether to bake shaderpack block ids into mc_Entity (emissive/material) -- Iris path + toggle.
             frameBlockIds = frameIrisGpu && VSGameConfig.CLIENT.getRenderShipBlockIds();
             // Re-bake when the bake mode flips. frameGpuEffective catches GPU <-> immediate; frameIrisGpu
