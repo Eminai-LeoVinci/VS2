@@ -1,5 +1,6 @@
 package org.valkyrienskies.mod.common.render;
 
+import com.mojang.blaze3d.pipeline.BlendFunction;
 import com.mojang.blaze3d.pipeline.RenderPipeline;
 import com.mojang.blaze3d.platform.DepthTestFunction;
 import com.mojang.blaze3d.shaders.UniformType;
@@ -9,6 +10,7 @@ import com.mojang.logging.LogUtils;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import net.minecraft.world.level.block.Blocks;
 import org.slf4j.Logger;
 
 /**
@@ -23,13 +25,18 @@ import org.slf4j.Logger;
  * pipeline against the exact {@code TERRAIN} object (not a copy). All Iris access is reflective so there
  * is no compile/runtime hard dependency.
  *
- * <p>We register ONE pipeline, bound to Iris's {@code TERRAIN_CUTOUT} program, and draw all of the hull's
- * opaque + cutout terrain through it. Solid block textures are fully opaque, so the cutout program's 0.5
+ * <p>We register TWO pipelines. One is bound to Iris's {@code TERRAIN_CUTOUT} program and draws all of the
+ * hull's opaque + cutout terrain. Solid block textures are fully opaque, so the cutout program's 0.5
  * alpha test passes every solid pixel unchanged (and most shaderpacks share one {@code gbuffers_terrain}
  * for solid and cutout anyway), so this is visually correct for the solid hull. The separate
  * {@code TERRAIN_SOLID} program was tried and renders the hull invisible in practice (the shaderpack does
- * not substitute its program for that assignment here), so we do not use it. Translucent geometry stays
- * on the immediate re-emit path (it needs vanilla's per-frame depth sort).
+ * not substitute its program for that assignment here), so we do not use it. The other is bound to the
+ * {@code TRANSLUCENT} program -- the pack's {@code gbuffers_water} -- and draws the ship's glass and water
+ * after the world's own translucent terrain (see {@code ShipTerrainMeshCache.flushDeferredTranslucentGpu}).
+ * Before it existed those went out on the immediate path, which Iris shades with its BLOCK program and
+ * flushes before its pre-translucent depth copy: to the pack a ship window was an opaque wall. Through the
+ * water program a window is glass (tinted, reflective, like the world's) and, with a material override from
+ * {@link ShipRenderHooks}, can even be water.
  *
  * <p>The mesh cache bakes sections into vanilla {@code DefaultVertexFormat.BLOCK} (32-byte) vertices.
  * TERRAIN's first 32 bytes are byte-identical to BLOCK (Position@0, Color@12, UV0@16, UV2@24, Normal@28),
@@ -58,6 +65,9 @@ public final class ShipTerrainIrisPipeline {
     private static RenderPipeline terrainPipeline;
     private static VertexFormat terrainFormat;
     private static int terrainStride;
+    // The second pipeline, for the ship's translucent meshes (glass, water): the pack's water program.
+    private static RenderPipeline translucentPipeline;
+    private static boolean translucentOk;
 
     // Byte offsets of the four Iris extras within a TERRAIN vertex, read from the runtime format at init.
     private static int offEntity;
@@ -93,6 +103,24 @@ public final class ShipTerrainIrisPipeline {
     /** The Iris-assigned terrain pipeline (TERRAIN format, cutout program), or null if unavailable. */
     public static RenderPipeline terrainPipeline() {
         return terrainPipeline;
+    }
+
+    /** True once the translucent pipeline is built + assigned to Iris's water program. Only meaningful after {@link #ready()}. */
+    public static boolean translucentReady() {
+        return translucentOk;
+    }
+
+    /** The Iris-assigned translucent pipeline (TERRAIN format, water program), or null if unavailable. */
+    public static RenderPipeline translucentPipeline() {
+        return translucentPipeline;
+    }
+
+    /**
+     * Whether the active pack maps {@code minecraft:water} to a material at all -- what a material override
+     * to water would carry. False for a pack with no block.properties (every id is neutral there).
+     */
+    public static boolean waterMaterialMapped(final Object blockIdMap) {
+        return shaderBlockId(blockIdMap, Blocks.WATER.defaultBlockState()) >= 0;
     }
 
     /**
@@ -161,6 +189,10 @@ public final class ShipTerrainIrisPipeline {
             LOGGER.info("VS ship terrain: registered Iris TERRAIN pipeline (cutout program, stride {})",
                 terrainStride);
 
+            // The translucent pipeline, for glass and water. Own try/catch: without it the translucent meshes
+            // simply stay on the immediate path under shaders, as they always did.
+            registerTranslucent(terrain, apiCls, progCls, api);
+
             // Also register into Iris's shadow program map so ships can cast shadows (gated at draw time by the
             // Ship Shadows config). Separate try/catch inside: a failure here leaves the proven main path intact.
             registerShadow();
@@ -173,6 +205,49 @@ public final class ShipTerrainIrisPipeline {
                 ? t.getCause() : t;
             LOGGER.warn("VS ship terrain: Iris pipeline registration failed ({}: {}); staying on the "
                 + "immediate path under shaders", c.getClass().getSimpleName(), c.getMessage());
+        }
+    }
+
+    /**
+     * A second pipeline on the same TERRAIN format object, assigned to Iris's TRANSLUCENT program. With no
+     * ALPHA_CUTOUT define Iris's match falls to its program-and-format loop, whose only water-program key is
+     * TERRAIN_TRANSLUCENT (the pack's gbuffers_water) -- Iris logs one warning about the alpha test at
+     * registration, which is expected. The pack's own blend overrides for that program (per-target blend
+     * modes) apply to this pipeline exactly as to world water; the TRANSLUCENT blend here is the fallback.
+     * Culled: a window's inner face must only be seen from inside, its outer face only from outside.
+     */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static void registerTranslucent(final VertexFormat terrain, final Class<?> apiCls,
+        final Class<?> progCls, final Object api) {
+        try {
+            translucentPipeline = RenderPipeline.builder()
+                .withLocation("valkyrienskies/iris_terrain_translucent")
+                .withVertexShader("core/block")
+                .withFragmentShader("core/block")
+                .withSampler("Sampler0")
+                .withSampler("Sampler2")
+                .withUniform("Projection", UniformType.UNIFORM_BUFFER)
+                .withUniform("Fog", UniformType.UNIFORM_BUFFER)
+                .withUniform("DynamicTransforms", UniformType.UNIFORM_BUFFER)
+                .withBlend(BlendFunction.TRANSLUCENT)
+                .withDepthTestFunction(DepthTestFunction.LEQUAL_DEPTH_TEST)
+                .withCull(true)
+                .withColorWrite(true)
+                .withDepthWrite(true)
+                .withVertexFormat(terrain, VertexFormat.Mode.QUADS)
+                .build();
+            apiCls.getMethod("assignPipeline", RenderPipeline.class, progCls)
+                .invoke(api, translucentPipeline, Enum.valueOf((Class) progCls, "TRANSLUCENT"));
+            translucentOk = true;
+            LOGGER.info("VS ship terrain: registered Iris TRANSLUCENT pipeline (water program, stride {})",
+                terrainStride);
+        } catch (final Throwable t) {
+            translucentOk = false;
+            translucentPipeline = null;
+            final Throwable c = (t instanceof java.lang.reflect.InvocationTargetException && t.getCause() != null)
+                ? t.getCause() : t;
+            LOGGER.warn("VS ship terrain: Iris translucent pipeline unavailable ({}: {}); ship glass and water "
+                + "stay on the immediate path under shaders", c.getClass().getSimpleName(), c.getMessage());
         }
     }
 

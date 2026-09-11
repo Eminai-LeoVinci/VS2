@@ -16,8 +16,10 @@ import org.valkyrienskies.mod.common.render.ShipTerrainMeshCache;
  * water is drawn; translucent writes depth, so a ship window in front of the sea rejected every water
  * fragment behind it and a glass hull over deep water showed the dark sea floor with no water in front
  * of it. With no shaderpack {@link ShipTerrainMeshCache} now holds that geometry back, and this hook
- * draws it once the TRANSLUCENT group is done. Under Iris nothing is deferred (Iris already draws those
- * buffers after terrain water), so the flush is a no-op there.
+ * draws it once the TRANSLUCENT group is done. Under Iris the same geometry comes from persistent GPU
+ * buffers instead, drawn here through the pack's water program (the second flush): Iris does not reorder
+ * the immediate buffers -- they went out with the features, shaded as opaque blocks -- so this is also
+ * where a ship window first becomes glass to a shaderpack.
  *
  * <p>The hook sits at the HEAD of the TRIPWIRE group, which the main pass always draws immediately after
  * the translucent one, rather than at the translucent group's RETURN: Sodium takes {@code renderGroup}
@@ -35,6 +37,7 @@ public abstract class MixinChunkSectionsToRender {
         final GpuSampler sampler, final CallbackInfo ci) {
         if (group == ChunkSectionLayerGroup.TRIPWIRE) {
             ShipTerrainMeshCache.INSTANCE.flushDeferredTranslucent();
+            ShipTerrainMeshCache.INSTANCE.flushDeferredTranslucentGpu();
         }
     }
 }

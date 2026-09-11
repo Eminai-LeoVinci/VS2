@@ -38,6 +38,7 @@ import net.fabricmc.fabric.api.renderer.v1.render.FabricBlockModelRenderer;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.DynamicUniforms;
 import net.minecraft.client.renderer.ItemBlockRenderTypes;
+import net.minecraft.client.renderer.LevelRenderer;
 import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.client.renderer.block.BlockRenderDispatcher;
 import net.minecraft.client.renderer.block.model.BakedQuad;
@@ -65,6 +66,7 @@ import org.joml.Matrix3f;
 import org.joml.Matrix4d;
 import org.joml.Matrix4dc;
 import org.joml.Matrix4f;
+import org.joml.Matrix4fStack;
 import org.joml.Vector3d;
 import org.joml.Vector3f;
 import org.joml.Vector4f;
@@ -148,6 +150,7 @@ public final class ShipTerrainMeshCache {
     private static final Matrix4f IDENTITY_TEX = new Matrix4f();
     private static final Supplier<String> GPU_BUFFER_LABEL = () -> "vs-ship-section";
     private static final Supplier<String> GPU_PASS_LABEL = () -> "vs_ship_terrain_gpu";
+    private static final Supplier<String> GPU_TRANSLUCENT_PASS_LABEL = () -> "vs_ship_terrain_gpu_translucent";
 
     // The persistent-GPU-buffer path: bake each section's solid/cutout geometry once into a GPU buffer
     // and redraw it with only a per-section transform changing, instead of re-emitting every vertex on
@@ -160,8 +163,9 @@ public final class ShipTerrainMeshCache {
     //   * Without a shaderpack it draws through the vanilla moving-block pipeline.
     //   * The flush runs from MixinFeatureRenderDispatcher: renderAllFeatures HEAD with no shaderpack
     //     (the hull must precede the mid-features draw of ship translucent), TAIL under Iris.
-    // Translucent geometry (glass/water) always stays on the immediate re-emit path -- it needs vanilla's
-    // per-frame back-to-front sort to blend correctly.
+    // Translucent geometry (glass/water) stays on the immediate re-emit path without a shaderpack -- it gets
+    // vanilla's per-frame back-to-front sort there. Under a shaderpack it takes the GPU route too, drawn
+    // through the pack's water program after the world's water (see frameIrisTranslucent).
 
     // Keyed by SectionPos.asLong-packed shipyard section position (disjoint per ship, so globally
     // unique). Primitive keys: the per-frame walk looks one up per non-air section, and a record
@@ -229,6 +233,33 @@ public final class ShipTerrainMeshCache {
     // must re-bake -- tracked like the other bake-mode flips.
     private boolean frameBlockIds;
     private boolean lastBlockIds;
+    // The emissive half of frameBlockIds: whether unhooked blocks get their pack id (the toggle) or the neutral -1.
+    private boolean frameEmissiveIds;
+    private boolean lastEmissiveIds;
+    // This frame the ShipRenderHooks overrides are asked for AND reach the screen (translucent route live, the
+    // pack maps minecraft:water). Mirrored to ShipRenderHooks.isActive() for the hooks' owners.
+    private boolean frameHooksActive;
+    // Under a shaderpack the ship's translucent meshes (glass, water) take the GPU route: baked into Iris's
+    // TERRAIN format with material ids like the hull, and drawn after the world's translucent group through the
+    // pack's WATER program (ShipTerrainIrisPipeline.translucentPipeline). Without this route they go out with
+    // the features as vanilla flushes them, drawn by the pack's BLOCK program with no material and before Iris's
+    // pre-translucent depth copy -- a window then reads as an opaque wall to the pack. Tracked like the other
+    // bake-mode flips: the meshes move between the immediate and the GPU lists.
+    private boolean frameIrisTranslucent;
+    private boolean lastIrisTranslucent;
+    // The after-water draw stopped reaching us (watchdog in renderAll): immediate path for the session.
+    private boolean irisTranslucentBroken;
+    private int translucentMissedFrames;
+    private boolean loggedTranslucentRoute;
+    // Per-frame queue of translucent GPU draws (main pass only, camera-visible sections), drawn from
+    // flushDeferredTranslucentGpu; the flag says it was.
+    private final List<GpuDrawItem> gpuTranslucentQueue = new ArrayList<>();
+    // The hooks' overlay sheets, drawn after the translucent queue in the same flush, only while their owner
+    // shows them (ShipRenderHooks.overlaysVisible()).
+    private final List<GpuDrawItem> gpuOverlayQueue = new ArrayList<>();
+    private boolean flushedTranslucent;
+    // The pack's block-id map last seen; a new object means a pack swap/reload -> the baked ids are stale.
+    private Object lastBlockIdMap;
 
     // Cached reflective handle to IrisApi.getInstance().isShaderPackInUse() -- resolved once, no hard dep.
     private static boolean irisResolved;
@@ -305,7 +336,7 @@ public final class ShipTerrainMeshCache {
      * the main pass paid for every behind-camera (shadow-only) section.
      */
     private record GpuDrawItem(Matrix4f shipPose, List<GpuMesh> meshes,
-        boolean cameraVisible, boolean shadowVisible) {
+        boolean cameraVisible, boolean shadowVisible, long shipId) {
     }
 
     private static final TextureAtlasSprite[] NO_SPRITES = new TextureAtlasSprite[0];
@@ -315,6 +346,15 @@ public final class ShipTerrainMeshCache {
         final List<Built> built = new ArrayList<>(1);
         // Solid/cutout/tripwire geometry: persistent GPU buffers, redrawn with a transform each frame.
         final List<GpuMesh> gpuMeshes = new ArrayList<>(2);
+        // Translucent geometry on the shaderpack route (frameIrisTranslucent): its own list, drawn after the
+        // world's water through the pack's water program, never into the shadow map.
+        final List<GpuMesh> gpuTranslucent = new ArrayList<>(1);
+        // ShipRenderHooks overlays (a submarine's window sheets): translucent, on the shaderpack route, drawn
+        // right after gpuTranslucent and only while ShipRenderHooks.overlaysVisible().
+        final List<GpuMesh> gpuOverlay = new ArrayList<>(1);
+        // A ShipRenderHooks hook answered for a block of this section at bake (overlay or not): this section
+        // re-bakes when the hook's owner asks for a relight.
+        boolean hooked;
         // Animated sprites this section's blocks use, collected at bake time. Sodium only advances a
         // sprite's animation if something marked it active that tick, and it never sees our geometry --
         // so every frame this section is drawn we have to report these by hand or they freeze.
@@ -334,7 +374,7 @@ public final class ShipTerrainMeshCache {
         long lastLightRebakeFrame = -1000L;
 
         boolean isEmpty() {
-            return built.isEmpty() && gpuMeshes.isEmpty();
+            return built.isEmpty() && gpuMeshes.isEmpty() && gpuTranslucent.isEmpty() && gpuOverlay.isEmpty();
         }
 
         void close() {
@@ -342,6 +382,14 @@ public final class ShipTerrainMeshCache {
                 m.close();
             }
             gpuMeshes.clear();
+            for (final GpuMesh m : gpuTranslucent) {
+                m.close();
+            }
+            gpuTranslucent.clear();
+            for (final GpuMesh m : gpuOverlay) {
+                m.close();
+            }
+            gpuOverlay.clear();
         }
     }
 
@@ -357,6 +405,8 @@ public final class ShipTerrainMeshCache {
     public boolean canUseCache() {
         if (cacheCooldown > 0) {
             cacheCooldown--;
+            // renderAll (the only writer of the hooks' active flag) is skipped this frame: say so.
+            ShipRenderHooks.setActive(false);
             return false;
         }
         return true;
@@ -451,24 +501,68 @@ public final class ShipTerrainMeshCache {
             // hull at HEAD restores the order the immediate path always had (2026-08-26).
             frameGpuEffective = frameIrisGpu || (gpuActive && !shadersOn);
             // Without a shaderpack the ship's translucent meshes are held back and drawn after the world's
-            // water (MixinChunkSectionsToRender); under a shaderpack they go out with the features as before.
-            // Off for the session once the deferred draw failed.
+            // water (MixinChunkSectionsToRender). Off for the session once the deferred draw failed.
             frameDeferTranslucent = !shadersOn && !deferTranslucentBroken;
             deferredTranslucent.clear();
-            // Whether to bake shaderpack block ids into mc_Entity (emissive/material) -- Iris path + toggle.
-            frameBlockIds = frameIrisGpu && VSGameConfig.CLIENT.getRenderShipBlockIds();
+            // Under a shaderpack the translucent meshes take the GPU route instead (frameIrisTranslucent), drawn
+            // from the same after-the-world's-water hook. Watchdog first: a queue left undrawn for three frames
+            // running means that hook is not reaching us (another mod cancelling the group, say), and the meshes
+            // go back to the immediate path for the session rather than stay invisible.
+            if (!gpuTranslucentQueue.isEmpty() && !flushedTranslucent) {
+                if (++translucentMissedFrames >= 3 && !irisTranslucentBroken) {
+                    irisTranslucentBroken = true;
+                    LOGGER.warn("VS ship terrain: the after-water translucent draw never ran for {} frames; ship "
+                        + "glass and water go back to the feature pass under shaders for this session",
+                        translucentMissedFrames);
+                }
+            } else {
+                translucentMissedFrames = 0;
+            }
+            gpuTranslucentQueue.clear();
+            gpuOverlayQueue.clear();
+            flushedTranslucent = false;
+            frameIrisTranslucent = frameIrisGpu && !irisTranslucentBroken
+                && ShipTerrainIrisPipeline.translucentReady()
+                && VSGameConfig.CLIENT.getRenderShipTranslucentViaShaderpack();
+            // Whether to bake shaderpack block ids into mc_Entity (emissive/material) -- Iris path + toggle. The
+            // per-face material hooks need the id stream too, whatever the emissive toggle says; with it off the
+            // unhooked blocks still get the neutral id.
+            frameEmissiveIds = frameIrisGpu && VSGameConfig.CLIENT.getRenderShipBlockIds();
+            final boolean hooksPossible = frameIrisTranslucent && ShipRenderHooks.any();
+            frameBlockIds = frameEmissiveIds || hooksPossible;
             // Re-bake when the bake mode flips. frameGpuEffective catches GPU <-> immediate; frameIrisGpu
             // catches a shaderpack toggle, which changes the bake FORMAT (vanilla BLOCK 32B <-> Iris
-            // TERRAIN 52B) while frameGpuEffective can stay true; frameBlockIds catches the emissive toggle,
-            // whose ids are baked into the buffer -- so all three must be tracked, or a section baked before a
-            // flip keeps a stale layout / stale (or missing) mc_Entity ids.
+            // TERRAIN 52B) while frameGpuEffective can stay true; the id flags catch the emissive toggle,
+            // whose ids are baked into the buffer; frameIrisTranslucent moves translucent meshes between the
+            // immediate and GPU lists -- so all of them must be tracked, or a section baked before a flip keeps
+            // a stale layout / stale (or missing) mc_Entity ids / the wrong list.
             if (frameGpuEffective != lastGpuEffective || frameIrisGpu != lastIrisGpu
-                || frameBlockIds != lastBlockIds) {
+                || frameBlockIds != lastBlockIds || frameEmissiveIds != lastEmissiveIds
+                || frameIrisTranslucent != lastIrisTranslucent) {
                 lastGpuEffective = frameGpuEffective;
                 lastIrisGpu = frameIrisGpu;
                 lastBlockIds = frameBlockIds;
+                lastEmissiveIds = frameEmissiveIds;
+                lastIrisTranslucent = frameIrisTranslucent;
                 clear();
             }
+            // A shaderpack swapped or reloaded with shaders left on rebuilds its block-id map, and the ids baked
+            // into the buffers are then the old pack's: start over. Identity is the right test -- Iris only
+            // replaces the map when its contents changed.
+            final Object blockIdMap = frameBlockIds ? ShipTerrainIrisPipeline.blockIdMap() : null;
+            if (blockIdMap != lastBlockIdMap) {
+                lastBlockIdMap = blockIdMap;
+                if (!sections.isEmpty()) {
+                    LOGGER.info("VS ship terrain: shaderpack block-id map changed; re-baking ship sections");
+                    clear();
+                }
+            }
+            // Whether material overrides reach the screen this frame: the translucent route is live and the pack
+            // maps minecraft:water, the material every hook so far asks for. ONE predicate for both the bake
+            // (whether hooks are asked at all) and the hooks' owners (who fall back to something else without
+            // it), so the two presentations can never be on at once.
+            frameHooksActive = hooksPossible && ShipTerrainIrisPipeline.waterMaterialMapped(blockIdMap);
+            ShipRenderHooks.setActive(frameHooksActive);
 
             // Camera rotation for this frame. Section-local GPU buffers are drawn with
             // (cameraModelView x shipPose) so they land exactly where the immediate path's
@@ -580,7 +674,7 @@ public final class ShipTerrainMeshCache {
                             if (!visible || lastBaked >= maxBakes) {
                                 continue;
                             }
-                            cached = bake(level, chunkX, sectionY, chunkZ, dispatcher, random);
+                            cached = bake(level, chunkX, sectionY, chunkZ, dispatcher, random, shipToWorld);
                             // Seed the shadow-cull cache with the verdict just computed above.
                             cached.shadowCullFrame = frame;
                             cached.shadowCullResult = shadowVisible;
@@ -612,10 +706,13 @@ public final class ShipTerrainMeshCache {
                             && lightRebaked < maxLightRebakes
                             && frame - cached.lastLightRebakeFrame >= LIGHT_REBAKE_COOLDOWN_FRAMES) {
                             final CachedSection fresh =
-                                bake(level, chunkX, sectionY, chunkZ, dispatcher, random);
+                                bake(level, chunkX, sectionY, chunkZ, dispatcher, random, shipToWorld);
                             fresh.shadowCullFrame = cached.shadowCullFrame;
                             fresh.shadowCullResult = cached.shadowCullResult;
                             fresh.lastLightRebakeFrame = frame;
+                            // A section a hook once answered for stays eligible for relights even when this
+                            // bake's answer was "nothing right now" (a window above the waterline).
+                            fresh.hooked |= cached.hooked;
                             cached.close();
                             sections.put(key, fresh);
                             cached = fresh;
@@ -626,7 +723,9 @@ public final class ShipTerrainMeshCache {
                         // never consumes them), so shadow-only sections skip the per-vertex CPU cost.
                         final boolean emitTranslucent = camVisible && !cached.built.isEmpty();
                         final boolean queueGpu = !cached.gpuMeshes.isEmpty();
-                        if (!emitTranslucent && !queueGpu) {
+                        final boolean queueTranslucentGpu = camVisible && !cached.gpuTranslucent.isEmpty();
+                        final boolean queueOverlayGpu = camVisible && !cached.gpuOverlay.isEmpty();
+                        if (!emitTranslucent && !queueGpu && !queueTranslucentGpu && !queueOverlayGpu) {
                             continue;
                         }
 
@@ -660,7 +759,17 @@ public final class ShipTerrainMeshCache {
                         // is mutated next section); the camera/shadow model-view is composed per pass at flush.
                         if (queueGpu) {
                             gpuDrawQueue.add(new GpuDrawItem(new Matrix4f(pose.pose()), cached.gpuMeshes,
-                                camVisible, shadowVisible));
+                                camVisible, shadowVisible, ship.getId()));
+                        }
+                        // Translucent on the shaderpack route: main pass only (camera-visible), drawn after the
+                        // world's water from flushDeferredTranslucentGpu.
+                        if (queueTranslucentGpu) {
+                            gpuTranslucentQueue.add(new GpuDrawItem(new Matrix4f(pose.pose()),
+                                cached.gpuTranslucent, true, false, ship.getId()));
+                        }
+                        if (queueOverlayGpu) {
+                            gpuOverlayQueue.add(new GpuDrawItem(new Matrix4f(pose.pose()),
+                                cached.gpuOverlay, true, false, ship.getId()));
                         }
                     }
                 });
@@ -683,6 +792,9 @@ public final class ShipTerrainMeshCache {
             LOGGER.error("Ship terrain mesh cache failed; using immediate per-block fallback for {} frames before retrying",
                 cacheCooldown, t);
             clear();
+            // The per-block fallback bakes no ids and no overrides: the hooks' owners must not believe otherwise.
+            frameHooksActive = false;
+            ShipRenderHooks.setActive(false);
         }
     }
 
@@ -791,35 +903,108 @@ public final class ShipTerrainMeshCache {
         }
     }
 
-    /**
-     * Draw all queued sections' persistent GPU meshes in a single render pass, mirroring vanilla
-     * {@code RenderType.draw}: same output-target/override selection, pipeline, default uniforms,
-     * textures and index buffer. The per-section model-view is supplied through the DynamicTransforms
-     * uniform; pipeline + textures are (re)bound only when the pipeline changes.
-     */
+    /** Draw the queued solid/cutout sections for one pass (main or shadow); see {@link #drawItems}. */
     private void flushGpuDraws(final boolean shadow) {
-        final DynamicUniforms uniforms = RenderSystem.getDynamicUniforms();
-
         // The base model-view composed onto each section's raw ship pose: the camera (main pass) or the sun
         // POV (shadow pass). For shadows Iris's GL encoder also redirects this draw onto the shadow framebuffer.
         final Matrix4f baseModelView = shadow ? ShipTerrainIrisPipeline.shadowModelView() : frameCamModelView;
         if (baseModelView == null) {
             return; // shadow pass but the shadow model-view wasn't available this frame
         }
-
         // Each pass draws ONLY its own items: the main pass skips shadow-only (behind-camera) sections
         // -- previously both passes drew the whole queue -- and the shadow pass skips camera-only ones.
-        final int total = gpuDrawQueue.size();
-        int n = 0;
-        for (int i = 0; i < total; i++) {
-            final GpuDrawItem item = gpuDrawQueue.get(i);
+        final List<GpuDrawItem> passItems = new ArrayList<>(gpuDrawQueue.size());
+        for (final GpuDrawItem item : gpuDrawQueue) {
             if (shadow ? item.shadowVisible() : item.cameraVisible()) {
-                n++;
+                passItems.add(item);
             }
         }
+        drawItems(passItems, baseModelView, shadow, GPU_PASS_LABEL);
+    }
+
+    /**
+     * Shaderpack route only: draw the ship's translucent meshes (glass, water) from their persistent buffers
+     * through the pack's water program. Called from MixinChunkSectionsToRender as the world's TRIPWIRE group
+     * starts, i.e. after the world's translucent terrain -- the slot the no-shaderpack deferral uses, for the
+     * same reason (a window drawn before the sea rejects every water fragment behind it) and for one more:
+     * Iris copies its "no translucents" depth just before the world's translucent group, so anything drawn
+     * earlier is an opaque surface to the pack's water shading. Only here is a ship window glass to it.
+     *
+     * <p>Unsorted: sections draw back to front by their centre, quads within a section in bake order. Two
+     * ship translucents on one ray inside a section may blend in the wrong order (a window seen through a
+     * window, ship water behind ship glass); the immediate path sorted those, and this route accepts the
+     * loss for the material ids and the draw slot. The config toggle restores the old path.
+     */
+    public void flushDeferredTranslucentGpu() {
+        if (!frameIrisTranslucent || flushedTranslucent
+            || (gpuTranslucentQueue.isEmpty() && gpuOverlayQueue.isEmpty())) {
+            return;
+        }
+        try {
+            final List<GpuDrawItem> items = new ArrayList<>(gpuTranslucentQueue);
+            items.sort((a, b) -> Float.compare(sectionDistanceSq(b), sectionDistanceSq(a)));
+            drawItems(items, frameCamModelView, false, GPU_TRANSLUCENT_PASS_LABEL);
+            // The hooks' sheets over the glass, when their owner shows them (camera inside the hull).
+            if (ShipRenderHooks.overlaysVisible() && !gpuOverlayQueue.isEmpty()) {
+                final List<GpuDrawItem> sheets = new ArrayList<>(gpuOverlayQueue);
+                sheets.sort((a, b) -> Float.compare(sectionDistanceSq(b), sectionDistanceSq(a)));
+                drawItems(sheets, frameCamModelView, false, GPU_TRANSLUCENT_PASS_LABEL);
+            }
+            flushedTranslucent = true;
+            gpuBackoff = 1;
+            if (!loggedTranslucentRoute) {
+                loggedTranslucentRoute = true;
+                LOGGER.info("VS ship terrain: ship glass and water draw after the world's water through the "
+                    + "shaderpack's water program ({} sections this frame)", items.size());
+            }
+        } catch (final Throwable t) {
+            gpuPathCooldown = RETRY_BASE_FRAMES * gpuBackoff;
+            gpuBackoff = Math.min(gpuBackoff * 2, RETRY_BACKOFF_MAX);
+            LOGGER.error("VS ship translucent GPU draw failed; using immediate re-emit for {} frames before retrying",
+                gpuPathCooldown, t);
+            clear();
+            gpuDrawQueue.clear();
+            gpuTranslucentQueue.clear();
+            gpuOverlayQueue.clear();
+        }
+        if (gpuFormatMismatch) {
+            gpuFormatMismatch = false;
+            clear();
+            gpuDrawQueue.clear();
+            gpuTranslucentQueue.clear();
+            gpuOverlayQueue.clear();
+        }
+    }
+
+    /** Squared camera distance of a queued section's centre: its pose is camera-relative, its extent 16. */
+    private static float sectionDistanceSq(final GpuDrawItem item) {
+        return item.shipPose().transformPosition(new Vector3f(8.0f, 8.0f, 8.0f)).lengthSquared();
+    }
+
+    /** The rotation (and any scale) of a section's pose without its translation -- what a normal matrix needs. */
+    private static Matrix4f rotationOf(final Matrix4f pose) {
+        return new Matrix4f(pose).setTranslation(0.0f, 0.0f, 0.0f);
+    }
+
+    /**
+     * Draw a list of sections' persistent GPU meshes, mirroring vanilla {@code RenderType.draw}: same
+     * output-target/override selection, pipeline, default uniforms, textures and index buffer. The per-section
+     * model-view is supplied through the DynamicTransforms uniform; pipeline + textures are (re)bound only when
+     * the pipeline changes.
+     *
+     * <p>One render pass per run of sections of the same ship. Under a shaderpack the pass is what carries the
+     * ship's ROTATION to the pack's normal matrix: Iris derives that matrix from RenderSystem's model-view when
+     * a pass is set up (the positions come through DynamicTransforms, which already hold camera x ship pose),
+     * so one pass for everything left every ship's normals unrotated -- tolerable on a hull, wrong on a
+     * normal-mapped window. The model-view stack gets the ship's rotation pushed for the run and popped after.
+     */
+    private void drawItems(final List<GpuDrawItem> items, final Matrix4f baseModelView, final boolean shadow,
+        final Supplier<String> label) {
+        final int n = items.size();
         if (n == 0) {
             return;
         }
+        final DynamicUniforms uniforms = RenderSystem.getDynamicUniforms();
 
         // PHASE 1 -- everything that MAPS a GPU buffer (the transforms + sizing the sequential index
         // buffer) MUST happen before a render pass is opened; mapping inside an open pass throws
@@ -830,25 +1015,17 @@ public final class ShipTerrainMeshCache {
         // separate writeTransform calls do NOT work here -- when the UBO hits its capacity mid-batch it
         // reallocates, so any slice handed out before that point references a freed buffer, which
         // transformed whole sections off-screen and made the ship vanish.
-        final GpuDrawItem[] passItems = new GpuDrawItem[n];
         final DynamicUniforms.Transform[] transforms = new DynamicUniforms.Transform[n];
         int maxIndexCount = 0;
-        int j = 0;
-        for (int i = 0; i < total; i++) {
-            final GpuDrawItem item = gpuDrawQueue.get(i);
-            if (!(shadow ? item.shadowVisible() : item.cameraVisible())) {
-                continue;
-            }
-            passItems[j] = item;
+        for (int i = 0; i < n; i++) {
+            final GpuDrawItem item = items.get(i);
             final Matrix4f modelView = new Matrix4f(baseModelView).mul(item.shipPose());
-            transforms[j] =
-                new DynamicUniforms.Transform(modelView, WHITE, NO_MODEL_OFFSET, IDENTITY_TEX);
+            transforms[i] = new DynamicUniforms.Transform(modelView, WHITE, NO_MODEL_OFFSET, IDENTITY_TEX);
             for (final GpuMesh gm : item.meshes()) {
                 if (gm.indexCount > maxIndexCount) {
                     maxIndexCount = gm.indexCount;
                 }
             }
-            j++;
         }
         if (maxIndexCount == 0) {
             return;
@@ -861,7 +1038,7 @@ public final class ShipTerrainMeshCache {
         final GpuBuffer indexBuffer = seq.getBuffer(maxIndexCount);
         final VertexFormat.IndexType indexType = seq.type();
 
-        // PHASE 2 -- the render pass does only pipeline/uniform/buffer binds + draws (no mapping).
+        // PHASE 2 -- the render passes do only pipeline/uniform/buffer binds + draws (no mapping).
         final RenderTarget target = OutputTarget.MAIN_TARGET.getRenderTarget();
         // Match vanilla exactly: honour Iris's (or anyone's) target overrides, else the main target.
         final GpuTextureView color = RenderSystem.outputColorTextureOverride != null
@@ -872,35 +1049,55 @@ public final class ShipTerrainMeshCache {
                 ? RenderSystem.outputDepthTextureOverride
                 : target.getDepthTextureView());
         final CommandEncoder encoder = RenderSystem.getDevice().createCommandEncoder();
+        final int terrainStride = ShipTerrainIrisPipeline.terrainStride();
+        // Main pass under a shaderpack only: the shadow pass is depth-only and its model-view is Iris's.
+        final boolean rotateNormals = frameIrisGpu && !shadow;
+        final Matrix4fStack modelViewStack = RenderSystem.getModelViewStack();
 
-        try (RenderPass pass = encoder.createRenderPass(GPU_PASS_LABEL, color, OptionalInt.empty(),
-            depth, OptionalDouble.empty())) {
-            RenderPipeline boundPipeline = null;
-            for (int i = 0; i < n; i++) {
-                final GpuBufferSlice transform = slices[i];
-                for (final GpuMesh gm : passItems[i].meshes()) {
-                    // Iris-format meshes (TERRAIN stride) draw through the Iris-assigned terrain pipeline
-                    // so the shaderpack's gbuffer program shades them. Vanilla-format meshes (no shaderpack)
-                    // use the render type's own pipeline.
-                    final int terrainStride = ShipTerrainIrisPipeline.terrainStride();
-                    final RenderPipeline pipeline = pipelineFor(gm, terrainStride);
-                    if (gm.vertexSize != pipeline.getVertexFormat().getVertexSize()) {
-                        // Shaderpack toggled since bake: the program now wants a different layout.
-                        gpuFormatMismatch = true;
-                        continue;
+        int start = 0;
+        while (start < n) {
+            final long shipId = items.get(start).shipId();
+            int end = start + 1;
+            while (end < n && items.get(end).shipId() == shipId) {
+                end++;
+            }
+            if (rotateNormals) {
+                modelViewStack.pushMatrix();
+                modelViewStack.mul(rotationOf(items.get(start).shipPose()));
+            }
+            try (RenderPass pass = encoder.createRenderPass(label, color, OptionalInt.empty(),
+                depth, OptionalDouble.empty())) {
+                RenderPipeline boundPipeline = null;
+                for (int i = start; i < end; i++) {
+                    final GpuBufferSlice transform = slices[i];
+                    for (final GpuMesh gm : items.get(i).meshes()) {
+                        // Iris-format meshes (TERRAIN stride) draw through the Iris-assigned pipelines so the
+                        // shaderpack's gbuffer programs shade them. Vanilla-format meshes (no shaderpack) use
+                        // the render type's own pipeline.
+                        final RenderPipeline pipeline = pipelineFor(gm, terrainStride);
+                        if (gm.vertexSize != pipeline.getVertexFormat().getVertexSize()) {
+                            // Shaderpack toggled since bake: the program now wants a different layout.
+                            gpuFormatMismatch = true;
+                            continue;
+                        }
+                        if (pipeline != boundPipeline) {
+                            pass.setPipeline(pipeline);
+                            RenderSystem.bindDefaultUniforms(pass);
+                            bindRenderTypeTextures(pass, gm.type);
+                            boundPipeline = pipeline;
+                        }
+                        pass.setUniform("DynamicTransforms", transform);
+                        pass.setVertexBuffer(0, gm.vertexBuffer);
+                        pass.setIndexBuffer(indexBuffer, indexType);
+                        pass.drawIndexed(0, 0, gm.indexCount, 1);
                     }
-                    if (pipeline != boundPipeline) {
-                        pass.setPipeline(pipeline);
-                        RenderSystem.bindDefaultUniforms(pass);
-                        bindRenderTypeTextures(pass, gm.type);
-                        boundPipeline = pipeline;
-                    }
-                    pass.setUniform("DynamicTransforms", transform);
-                    pass.setVertexBuffer(0, gm.vertexBuffer);
-                    pass.setIndexBuffer(indexBuffer, indexType);
-                    pass.drawIndexed(0, 0, gm.indexCount, 1);
+                }
+            } finally {
+                if (rotateNormals) {
+                    modelViewStack.popMatrix();
                 }
             }
+            start = end;
         }
     }
 
@@ -911,7 +1108,8 @@ public final class ShipTerrainMeshCache {
      */
     private static RenderPipeline pipelineFor(final GpuMesh gm, final int terrainStride) {
         if (terrainStride > 0 && gm.vertexSize == terrainStride) {
-            final RenderPipeline p = ShipTerrainIrisPipeline.terrainPipeline();
+            final RenderPipeline p = gm.type == RenderTypes.translucentMovingBlock()
+                ? ShipTerrainIrisPipeline.translucentPipeline() : ShipTerrainIrisPipeline.terrainPipeline();
             if (p != null) {
                 return p;
             }
@@ -1014,7 +1212,8 @@ public final class ShipTerrainMeshCache {
 
     /** Bake one shipyard section into per-RenderType meshes (section-local coords). */
     private CachedSection bake(final ClientLevel level, final int sectionX, final int sectionY,
-        final int sectionZ, final BlockRenderDispatcher dispatcher, final RandomSource random) {
+        final int sectionZ, final BlockRenderDispatcher dispatcher, final RandomSource random,
+        final Matrix4dc shipToWorld) {
 
         final CachedSection result = new CachedSection();
         result.lastUsedFrame = frame;
@@ -1044,7 +1243,10 @@ public final class ShipTerrainMeshCache {
         // builder unchanged -- no overhead and identical behaviour to before.
         final boolean captureBlockIds = frameBlockIds;
         final Map<RenderType, CountingVertexConsumer> counters = captureBlockIds ? new HashMap<>(4) : null;
-        final short[] currentBlockId = {-1};
+        final BlockCtx ctx = new BlockCtx();
+        // Material/light overrides from other mods (a submarine's windows) -- only where they can reach the
+        // screen (the same predicate their owners see, so neither side acts alone).
+        final boolean askHooks = captureBlockIds && frameHooksActive;
 
         // Animated-sprite tracking for Sodium (see CachedSection.animatedSprites).
         //
@@ -1077,7 +1279,12 @@ public final class ShipTerrainMeshCache {
         final FabricBlockModelRenderer fabricModelRenderer =
             (FabricBlockModelRenderer) (Object) dispatcher.getModelRenderer();
         final BlockVertexConsumerProvider ctmConsumers =
-            layer -> builderFor(builders, backings, counters, currentBlockId, movingBlockRenderType(layer));
+            layer -> builderFor(builders, backings, counters, ctx, movingBlockRenderType(layer));
+        // The hooks' overlay sheets go into their own translucent buffer (drawn after the block's own quads,
+        // and only while their owner shows them), created on the first sheet.
+        BufferBuilder overlayBuilder = null;
+        ByteBufferBuilder overlayBacking = null;
+        CountingVertexConsumer overlayCounter = null;
 
         try {
             for (int lx = 0; lx < 16; lx++) {
@@ -1088,9 +1295,19 @@ public final class ShipTerrainMeshCache {
                             continue;
                         }
                         // Tag this block's vertices (both the fluid and model emit below) with its shaderpack
-                        // block id; -1 off the Iris path / no pack / unmapped state (neutral mc_Entity).
-                        currentBlockId[0] = ShipTerrainIrisPipeline.shaderBlockId(blockIdMap, state);
+                        // block id; -1 off the Iris path / no pack / emissive off / unmapped state (neutral).
+                        ctx.id = frameEmissiveIds ? ShipTerrainIrisPipeline.shaderBlockId(blockIdMap, state)
+                            : (short) -1;
                         final BlockPos posWorld = new BlockPos(baseX + lx, baseY + ly, baseZ + lz);
+                        // A hook's answer marks the section as a relight candidate whether or not it asks for
+                        // any overlay; the sheets themselves are laid after the block's own quads, below.
+                        ShipRenderHooks.FaceOverrides overrides = null;
+                        if (askHooks) {
+                            overrides = ShipRenderHooks.query(level, posWorld, state, shipToWorld);
+                            if (overrides != null) {
+                                result.hooked = true;
+                            }
+                        }
 
                         final FluidState fluidState = state.getFluidState();
 
@@ -1111,7 +1328,7 @@ public final class ShipTerrainMeshCache {
                             // is exactly our cache space -- feed it straight in.
                             final RenderType rt = fluidRenderType(fluidState);
                             dispatcher.renderLiquid(posWorld, level,
-                                builderFor(builders, backings, counters, currentBlockId, rt), state, fluidState);
+                                builderFor(builders, backings, counters, ctx, rt), state, fluidState);
                         }
 
                         if (state.getRenderShape() == RenderShape.MODEL) {
@@ -1125,26 +1342,76 @@ public final class ShipTerrainMeshCache {
                                 true, state.getSeed(posWorld), OverlayTexture.NO_OVERLAY);
                             pose.popPose();
                         }
+
+                        // The hooks' overlay sheets: one quad a hair outside each asked-for face, with the
+                        // OTHER state's material id, and the hook's light and tint. Emitted after the block's
+                        // own quads so a sheet blends over its window, never under it.
+                        if (overrides != null && overrides.any()) {
+                            if (overlayBuilder == null) {
+                                overlayBacking = new ByteBufferBuilder(INITIAL_BUFFER_BYTES);
+                                overlayBuilder = new BufferBuilder(overlayBacking, VertexFormat.Mode.QUADS,
+                                    DefaultVertexFormat.BLOCK);
+                                overlayCounter = new CountingVertexConsumer(overlayBuilder, ctx);
+                            }
+                            final short blockId = ctx.id;
+                            for (final Direction d : Direction.values()) {
+                                final BlockState material = overrides.material[d.ordinal()];
+                                if (material == null) {
+                                    continue;
+                                }
+                                final short id = ShipTerrainIrisPipeline.shaderBlockId(blockIdMap, material);
+                                if (id < 0) {
+                                    continue; // the pack has no material for it: a sheet would say nothing
+                                }
+                                // Lit by the cell it faces (a torch inside the hull reaches it), with the
+                                // hook's SKY half in place of the cell's when the hook gave one.
+                                final int cellLight = LevelRenderer.getLightColor(level, posWorld.relative(d));
+                                final int hookLight = overrides.lightmap[d.ordinal()];
+                                final int light = hookLight == ShipRenderHooks.KEEP_LIGHT ? cellLight
+                                    : ((cellLight & 0xFFFF) | (hookLight & 0xFFFF0000));
+                                ctx.id = id;
+                                emitOverlayQuad(overlayCounter, lx, ly, lz, d,
+                                    dispatcher.getBlockModel(material).particleIcon(),
+                                    overrides.color[d.ordinal()], light);
+                            }
+                            ctx.id = blockId;
+                        }
                     }
                 }
             }
 
+            if (overlayBuilder != null) {
+                try (MeshData mesh = overlayBuilder.build()) {
+                    if (mesh != null && frameGpuEffective) {
+                        final short[] ids = overlayCounter.ids();
+                        final GpuMesh gm = uploadGpuMesh(RenderTypes.translucentMovingBlock(), mesh,
+                            ids.length == mesh.drawState().vertexCount() ? ids : null);
+                        if (gm != null) {
+                            result.gpuOverlay.add(gm);
+                        }
+                    }
+                }
+            }
             for (final Map.Entry<RenderType, BufferBuilder> entry : builders.entrySet()) {
                 try (MeshData mesh = entry.getValue().build()) {
                     if (mesh == null) {
                         continue;
                     }
                     final RenderType type = entry.getKey();
-                    // Translucent needs per-frame depth sorting -> immediate path. Everything else
-                    // (solid/cutout/tripwire, and opaque fluids like lava) -> persistent GPU buffer,
-                    // provided it draws QUADS (it always does) so the one shared sequential index buffer
-                    // applies to every mesh; anything else falls back to the immediate path.
-                    if (frameGpuEffective && type != RenderTypes.translucentMovingBlock()
+                    final boolean translucent = type == RenderTypes.translucentMovingBlock();
+                    // Translucent needs per-frame depth sorting -> immediate path, EXCEPT on the shaderpack
+                    // route, where it is baked like the hull (material ids and all) into its own list and drawn
+                    // through the pack's water program; that route is unsorted (see
+                    // flushDeferredTranslucentGpu). Everything else (solid/cutout/tripwire, and opaque fluids
+                    // like lava) -> persistent GPU buffer, provided it draws QUADS (it always does) so the one
+                    // shared sequential index buffer applies to every mesh; anything else falls back to the
+                    // immediate path.
+                    if (frameGpuEffective && (!translucent || frameIrisTranslucent)
                         && mesh.drawState().mode() == VertexFormat.Mode.QUADS) {
                         final short[] ids = blockIdsFor(counters, type, mesh.drawState().vertexCount());
                         final GpuMesh gm = uploadGpuMesh(type, mesh, ids);
                         if (gm != null) {
-                            result.gpuMeshes.add(gm);
+                            (translucent ? result.gpuTranslucent : result.gpuMeshes).add(gm);
                         }
                     } else {
                         final Built b = decode(type, mesh);
@@ -1157,6 +1424,9 @@ public final class ShipTerrainMeshCache {
         } finally {
             for (final ByteBufferBuilder backing : backings.values()) {
                 backing.close();
+            }
+            if (overlayBacking != null) {
+                overlayBacking.close();
             }
         }
         if (trackSprites && !sectionSprites.isEmpty()) {
@@ -1362,7 +1632,7 @@ public final class ShipTerrainMeshCache {
 
     private static VertexConsumer builderFor(final Map<RenderType, BufferBuilder> builders,
         final Map<RenderType, ByteBufferBuilder> backings,
-        final Map<RenderType, CountingVertexConsumer> counters, final short[] currentBlockId,
+        final Map<RenderType, CountingVertexConsumer> counters, final BlockCtx ctx,
         final RenderType rt) {
 
         BufferBuilder builder = builders.get(rt);
@@ -1380,10 +1650,64 @@ public final class ShipTerrainMeshCache {
         // uses this type is tagged with the current block id, in emission order.
         CountingVertexConsumer counter = counters.get(rt);
         if (counter == null) {
-            counter = new CountingVertexConsumer(builder, currentBlockId);
+            counter = new CountingVertexConsumer(builder, ctx);
             counters.put(rt, counter);
         }
         return counter;
+    }
+
+    /** The block being emitted, for the counters: its shaderpack id (or an overlay sheet's, while one is laid). */
+    private static final class BlockCtx {
+        short id = -1;
+    }
+
+    /** Vertex offset of an overlay sheet from its face: enough to win the depth test, too little to see. */
+    private static final float OVERLAY_INSET = 1.0f / 64.0f;
+
+    /**
+     * One overlay sheet (see {@link ShipRenderHooks}): a unit quad a hair outside face {@code d} of the block at
+     * section-local ({@code lx}, {@code ly}, {@code lz}), wound counter-clockwise seen from the side it faces,
+     * carrying the sprite, tint and packed light given. The id it is counted with is whatever {@code ctx.id}
+     * holds when it is emitted.
+     */
+    private static void emitOverlayQuad(final VertexConsumer out, final int lx, final int ly, final int lz,
+        final Direction d, final TextureAtlasSprite sprite, final int argb, final int light) {
+        // Two tangents a, b with a x b = the face normal, so p0..p3 = c -a-b, c +a-b, c +a+b, c -a+b is
+        // counter-clockwise from the +normal side (what the pipeline's back-face cull keeps).
+        final float ax;
+        final float ay;
+        final float az;
+        final float bx;
+        final float by;
+        final float bz;
+        switch (d) {
+            case UP -> { ax = 0; ay = 0; az = 1; bx = 1; by = 0; bz = 0; }
+            case DOWN -> { ax = 1; ay = 0; az = 0; bx = 0; by = 0; bz = 1; }
+            case EAST -> { ax = 0; ay = 1; az = 0; bx = 0; by = 0; bz = 1; }
+            case WEST -> { ax = 0; ay = 0; az = 1; bx = 0; by = 1; bz = 0; }
+            case SOUTH -> { ax = 1; ay = 0; az = 0; bx = 0; by = 1; bz = 0; }
+            default -> { ax = 0; ay = 1; az = 0; bx = 1; by = 0; bz = 0; } // NORTH
+        }
+        final float nx = d.getStepX();
+        final float ny = d.getStepY();
+        final float nz = d.getStepZ();
+        final float cx = lx + 0.5f + nx * (0.5f + OVERLAY_INSET);
+        final float cy = ly + 0.5f + ny * (0.5f + OVERLAY_INSET);
+        final float cz = lz + 0.5f + nz * (0.5f + OVERLAY_INSET);
+        final float u0 = sprite.getU0();
+        final float u1 = sprite.getU1();
+        final float v0 = sprite.getV0();
+        final float v1 = sprite.getV1();
+        final int color = argb == 0 ? 0xFFFFFFFF : argb;
+        final int overlay = OverlayTexture.NO_OVERLAY;
+        out.addVertex(cx - 0.5f * (ax + bx), cy - 0.5f * (ay + by), cz - 0.5f * (az + bz),
+            color, u0, v0, overlay, light, nx, ny, nz);
+        out.addVertex(cx + 0.5f * (ax - bx), cy + 0.5f * (ay - by), cz + 0.5f * (az - bz),
+            color, u1, v0, overlay, light, nx, ny, nz);
+        out.addVertex(cx + 0.5f * (ax + bx), cy + 0.5f * (ay + by), cz + 0.5f * (az + bz),
+            color, u1, v1, overlay, light, nx, ny, nz);
+        out.addVertex(cx - 0.5f * (ax - bx), cy - 0.5f * (ay - by), cz - 0.5f * (az - bz),
+            color, u0, v1, overlay, light, nx, ny, nz);
     }
 
     /** The per-vertex block-id stream captured for {@code type}, or null when unavailable or length-mismatched. */
@@ -1413,21 +1737,21 @@ public final class ShipTerrainMeshCache {
     private static boolean warnedBlockIdMismatch;
 
     /**
-     * Wraps a bake BufferBuilder to record every vertex's shaderpack block id (read from a shared 1-element
-     * holder set once per block) so repack can write mc_Entity. Counting hooks ONLY the two vertex-starting
-     * addVertex overloads -- the 3-arg chained form (immediate / liquid path) and the 11-arg form (Indigo /
-     * FRAPI / CTM path) -- so each vertex is recorded exactly once, in emission order, which equals the order
-     * repack walks the built mesh. Every other VertexConsumer method delegates unchanged (the interface
-     * defaults decompose into these two), so the vertex DATA is identical; we only observe the id stream.
+     * Wraps a bake BufferBuilder to record every vertex's shaderpack block id (read from a shared holder set once
+     * per block) so repack can write mc_Entity. Counting hooks ONLY the two vertex-starting addVertex overloads --
+     * the 3-arg chained form (Sodium's FRAPI renderer, the liquid renderer, and every other chained caller) and
+     * the 11-arg form (Indigo / vanilla bulk data) -- so each vertex is recorded exactly once, in emission
+     * order, which equals the order repack walks the built mesh. Every other VertexConsumer method delegates
+     * unchanged, so the vertex DATA is identical; we only observe the id stream.
      */
     private static final class CountingVertexConsumer implements VertexConsumer {
         private final VertexConsumer delegate;
-        private final short[] currentBlockId;
+        private final BlockCtx ctx;
         private final ShortArrayList ids = new ShortArrayList();
 
-        CountingVertexConsumer(final VertexConsumer delegate, final short[] currentBlockId) {
+        CountingVertexConsumer(final VertexConsumer delegate, final BlockCtx ctx) {
             this.delegate = delegate;
-            this.currentBlockId = currentBlockId;
+            this.ctx = ctx;
         }
 
         short[] ids() {
@@ -1436,7 +1760,7 @@ public final class ShipTerrainMeshCache {
 
         @Override
         public VertexConsumer addVertex(final float x, final float y, final float z) {
-            ids.add(currentBlockId[0]);
+            ids.add(ctx.id);
             delegate.addVertex(x, y, z);
             return this;
         }
@@ -1444,7 +1768,7 @@ public final class ShipTerrainMeshCache {
         @Override
         public void addVertex(final float x, final float y, final float z, final int color, final float u,
             final float v, final int overlay, final int light, final float nx, final float ny, final float nz) {
-            ids.add(currentBlockId[0]);
+            ids.add(ctx.id);
             delegate.addVertex(x, y, z, color, u, v, overlay, light, nx, ny, nz);
         }
 
@@ -1543,8 +1867,47 @@ public final class ShipTerrainMeshCache {
             // no whole-ship blink; only the one changed section's shadow drops, for the existing ~1-frame lag.)
             // Identity match is exact: the queue stores cached.gpuMeshes by reference (see the renderAll enqueue).
             gpuDrawQueue.removeIf(item -> item.meshes() == removed.gpuMeshes);
+            gpuTranslucentQueue.removeIf(item -> item.meshes() == removed.gpuTranslucent);
+            gpuOverlayQueue.removeIf(item -> item.meshes() == removed.gpuOverlay);
             blockEditStamp++;
         }
+    }
+
+    /**
+     * Flag every cached section of a ship whose bake applied a {@link ShipRenderHooks} override for a
+     * light-only re-bake: in place, on the light budget, the mesh drawing meanwhile. For a hook whose answer
+     * depends on the world around the ship (the sea's light at a window's depth). Block coordinates,
+     * shipyard space, inclusive. Returns how many sections were flagged.
+     */
+    public int relightHookedSections(final int minX, final int minY, final int minZ,
+        final int maxX, final int maxY, final int maxZ) {
+        if (sections.isEmpty()) {
+            return 0;
+        }
+        final int sx0 = minX >> 4;
+        final int sy0 = minY >> 4;
+        final int sz0 = minZ >> 4;
+        final int sx1 = maxX >> 4;
+        final int sy1 = maxY >> 4;
+        final int sz1 = maxZ >> 4;
+        int n = 0;
+        for (final it.unimi.dsi.fastutil.longs.Long2ObjectMap.Entry<CachedSection> e
+            : sections.long2ObjectEntrySet()) {
+            final CachedSection cs = e.getValue();
+            if (!cs.hooked || cs.lightDirty) {
+                continue;
+            }
+            final long key = e.getLongKey();
+            final int sx = SectionPos.x(key);
+            final int sy = SectionPos.y(key);
+            final int sz = SectionPos.z(key);
+            if (sx < sx0 || sx > sx1 || sy < sy0 || sy > sy1 || sz < sz0 || sz > sz1) {
+                continue;
+            }
+            cs.lightDirty = true;
+            n++;
+        }
+        return n;
     }
 
     /** See {@link #blockEditStamp} -- changes when any ship section is evicted for a block edit. */

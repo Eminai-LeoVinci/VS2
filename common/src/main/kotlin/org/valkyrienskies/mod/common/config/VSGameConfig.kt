@@ -120,6 +120,14 @@ object VSGameConfig {
                 "Toggle in-game with /vs ship-emissive <true|false>. Default on."
         )
         var renderShipBlockIds = true
+
+        @ConfigEntry(
+            description = "Under a shaderpack, draw ship glass and water through the pack's water program, after " +
+                "the world's own water, with their block ids -- so a ship window is tinted and reflective like " +
+                "a world one instead of shaded as an opaque block, and a submarine's windows can read as water " +
+                "from inside. Off = the old path (drawn with the features by the pack's block program). Default on."
+        )
+        var renderShipTranslucentViaShaderpack = true
     }
 
     class Server {
