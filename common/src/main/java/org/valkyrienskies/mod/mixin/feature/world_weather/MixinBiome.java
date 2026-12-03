@@ -10,8 +10,11 @@ import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.biome.Biome;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import org.valkyrienskies.mod.common.CompatUtil;
 import org.valkyrienskies.mod.common.VSGameUtilsKt;
+import org.valkyrienskies.mod.common.config.VSGameConfig;
 
 @Mixin(Biome.class)
 public class MixinBiome {
@@ -32,5 +35,15 @@ public class MixinBiome {
     int useCombinedLighting(LevelReader instance, LightLayer lightLayer, BlockPos pos, Operation<Integer> original) {
         if (instance instanceof Level level) return CompatUtil.INSTANCE.getCompoundBrightness(level, lightLayer, pos, null);
         return original.call(instance, lightLayer, pos);
+    }
+
+    // /vs snow-accumulation off (snowOnShips): weather never snows onto a ship. Ice is left alone: it only forms on
+    // water the ship carries, which is cargo like anything else.
+    @Inject(method = "shouldSnow", at = @At("HEAD"), cancellable = true)
+    void vs$noSnowOnShips(LevelReader levelReader, BlockPos blockPos, CallbackInfoReturnable<Boolean> cir) {
+        if (!VSGameConfig.SERVER.getSnowOnShips() && levelReader instanceof Level level
+            && VSGameUtilsKt.isBlockInShipyard(level, blockPos)) {
+            cir.setReturnValue(false);
+        }
     }
 }
