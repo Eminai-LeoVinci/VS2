@@ -8,12 +8,14 @@ import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundLoginPacket;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.chunk.LevelChunk;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.At.Shift;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.valkyrienskies.mod.client.ShipChunkRelight;
 import org.valkyrienskies.mod.common.IShipObjectWorldClientCreator;
 import org.valkyrienskies.mod.common.VSGameUtilsKt;
 import org.valkyrienskies.mod.common.ValkyrienSkiesMod;
@@ -78,6 +80,14 @@ public class MixinClientPacketListener {
             lerpTo.call(instance, x, y, z, yRot, xRot, 1);
         } else {
             lerpTo.call(instance, x, y, z, yRot, xRot, lerpSteps);
+        }
+    }
+
+    // Ship chunks are relit once vanilla has applied and switched on the chunk's light (see ShipChunkRelight).
+    @Inject(method = "enableChunkLight", at = @At("TAIL"))
+    private void vs$relightShipChunk(final LevelChunk chunk, final int x, final int z, final CallbackInfo ci) {
+        if (VSGameUtilsKt.isChunkInShipyard(this.level, x, z)) {
+            ShipChunkRelight.relight(this.level, chunk);
         }
     }
 }

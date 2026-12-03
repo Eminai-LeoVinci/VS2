@@ -13,18 +13,14 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientChunkCache;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.chunk.SectionRenderDispatcher;
-import net.minecraft.core.BlockPos;
-import net.minecraft.core.SectionPos;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData.BlockEntityTagOutput;
 import net.minecraft.world.level.ChunkPos;
-import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.levelgen.Heightmap;
-import net.minecraft.world.level.lighting.LevelLightEngine;
 import org.joml.Vector3i;
 import org.valkyrienskies.core.api.ships.ClientShip;
 import org.valkyrienskies.core.api.ships.properties.ChunkClaim;
@@ -150,10 +146,7 @@ public abstract class MixinClientChunkCache implements ClientChunkCacheDuck {
                     }
                 }
 
-                relightChunk(worldChunk);
-                while (this.level.getLightEngine().runLightUpdates() > 0) {
-                    // Keep flushing until light propagation settles for this ship chunk.
-                }
+                // The chunk is relit once its light data has landed: ShipChunkRelight, from enableChunkLight.
 
                 if (ValkyrienCommonMixinConfigPlugin.getVSRenderer() != VSRenderer.SODIUM) {
                     final IVSViewAreaMethods viewArea = (IVSViewAreaMethods)
@@ -226,51 +219,6 @@ public abstract class MixinClientChunkCache implements ClientChunkCacheDuck {
                 .valkyrienskies$unloadChunk(chunkX, chunkZ);
         }
         SodiumCompat.onChunkRemoved(level, chunkX, chunkZ);
-    }
-
-    @Unique
-    private void relightChunk(final LevelChunk chunk) {
-        try {
-            final LevelLightEngine lightEngine = this.level.getLightEngine();
-            final ChunkPos cp = chunk.getPos();
-            final int baseX = cp.getMinBlockX();
-            final int baseZ = cp.getMinBlockZ();
-
-            final LevelChunkSection[] sections = chunk.getSections();
-            for (int sIdx = 0; sIdx < sections.length; sIdx++) {
-                final LevelChunkSection section = sections[sIdx];
-                if (section != null && !section.hasOnlyAir()) {
-                    final int sectionY = chunk.getSectionYFromSectionIndex(sIdx);
-                    lightEngine.updateSectionStatus(SectionPos.of(cp.x, sectionY, cp.z), false);
-                }
-            }
-
-            for (int dx = -1; dx <= 1; dx++) {
-                for (int dz = -1; dz <= 1; dz++) {
-                    lightEngine.propagateLightSources(new ChunkPos(cp.x + dx, cp.z + dz));
-                }
-            }
-
-            for (int sIdx = 0; sIdx < sections.length; sIdx++) {
-                final LevelChunkSection section = sections[sIdx];
-                if (section == null || section.hasOnlyAir()) {
-                    continue;
-                }
-                final int sectionY = chunk.getSectionYFromSectionIndex(sIdx);
-                final int baseY = sectionY << 4;
-                for (int lx = 0; lx < 16; lx++) {
-                    for (int ly = 0; ly < 16; ly++) {
-                        for (int lz = 0; lz < 16; lz++) {
-                            if (!section.getBlockState(lx, ly, lz).is(Blocks.AIR)) {
-                                lightEngine.checkBlock(new BlockPos(baseX + lx, baseY + ly, baseZ + lz));
-                            }
-                        }
-                    }
-                }
-            }
-        } catch (final Exception ignored) {
-            // Do not fail chunk application if relight bookkeeping changes across versions.
-        }
     }
 
     @Unique
