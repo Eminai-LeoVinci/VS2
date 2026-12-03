@@ -293,7 +293,9 @@ class ValkyrienSkiesModFabric : ModInitializer {
                         )
                     )
                     .then(
-                        ClientCommandManager.literal("influence-border").then(
+                        ClientCommandManager.literal("influence-border")
+                            .executes { reportInfluenceBorder(it.source) }
+                            .then(
                             ClientCommandManager.argument("enabled", BoolArgumentType.bool()).executes { ctx ->
                                 val enabled = BoolArgumentType.getBool(ctx, "enabled")
                                 ShipDebugRender.influenceBorder = enabled
@@ -475,6 +477,22 @@ class ValkyrienSkiesModFabric : ModInitializer {
     }
 
     private val INFLUENCE_FACE_NAMES = listOf("Top", "Bottom", "Left", "Right", "Front", "Back")
+
+    /** Bare `/vs influence-border`: the six face values, and whether the wireframe is showing. */
+    private fun reportInfluenceBorder(source: FabricClientCommandSource): Int {
+        val c = VSClientConfig.CLIENT
+        val values = listOf(
+            "Top" to c.influenceExtendTop, "Bottom" to c.influenceExtendBottom, "Left" to c.influenceExtendLeft,
+            "Right" to c.influenceExtendRight, "Front" to c.influenceExtendFront, "Back" to c.influenceExtendBack
+        ).joinToString(", ") { (face, v) -> "$face %.1f".format(v) }
+        source.sendFeedback(
+            Component.literal(
+                "Influence border (blocks past the hull): $values. Wireframe " +
+                    if (ShipDebugRender.influenceBorder) "on." else "off."
+            )
+        )
+        return 1
+    }
 
     /**
      * Apply a signed change to one face of the global ship influence-border extension
