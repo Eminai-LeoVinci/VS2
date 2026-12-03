@@ -25,20 +25,27 @@ import org.valkyrienskies.core.api.ships.ClientShip;
  *
  * <p>1.21.1 DIFFERENCES vs the 1.21.11 implementation:
  * <ul>
- * <li>WHOLE-SHIP CULL ONLY -- no {@code VoxyPerPixel} merge. On 1.21.1 ship terrain draws inside the
- *     Sodium terrain passes interleaved with world terrain (per-ship render lists in
- *     {@code RenderSectionManager.renderLayer}), so there is no discrete hull-draw point to bracket
- *     with a scoped depth merge. The cull alone was the shipped, proven solution on 1.21.11 for
- *     months before per-pixel landed.</li>
+ * <li>FALLBACK ONCE {@link VoxyPerPixel} RUNS. Ship terrain used to draw inside the Sodium terrain
+ *     passes interleaved with world terrain, so there was no discrete hull-draw point to bracket with a
+ *     scoped depth merge, and this whole-ship cull was all 1.21.1 had. The VS-VOXY-ORDER deferral (below)
+ *     made the ship draw its own step after Voxy's pass, so VoxyPerPixel now merges LOD depth around it
+ *     and this cull stands down once that merge has run. It still covers Voxy builds or packs where the
+ *     merge can't run.</li>
  * <li>The per-ship verdict cache lives HERE (time-based TTL, staggered per ship) instead of in a
  *     LevelRenderer mixin -- the 1.21.1 call sites (terrain layer draw + ship block entities) have no
  *     shared per-frame hook to stamp frames from. Each verdict costs a synchronous GPU depth
  *     readback, so it is refreshed every ~130 ms, not every frame.</li>
  * <li>IRIS-GATED FROM DAY ONE (the 1.21.11 "vanilla stand-down" fix is built in): without a
  *     shaderpack Voxy blits LOD colour AND depth into the main framebuffer itself, so ships
- *     depth-test against LOD natively and need no cull -- and Voxy's vanilla pipeline copies REAL
- *     terrain depth into the very buffer sampled here, which would false-positive whenever the
- *     camera is near the ground.</li>
+ *     depth-test against LOD natively and need no cull -- and Voxy's vanilla pipeline writes depth 0
+ *     (nearest) into the very buffer sampled here under every pixel real terrain already covers, which
+ *     would false-positive whenever the camera is near the ground.</li>
+ * <li>DRAW ORDER (VS-VOXY-ORDER): both the native depth test and this cull depend on ship SOLID/CUTOUT
+ *     terrain being drawn AFTER Voxy's LOD pass (fabric MixinRenderSectionManager +
+ *     MixinSodiumWorldRendererShipOrder). Voxy only draws LOD where the depth buffer is still empty, so a
+ *     hull drawn before it was never covered by a nearer LOD hill -- and its pixels read back here as open
+ *     sky (Voxy's Iris pipeline resets its depth to 1.0 under every already-drawn pixel), so a ship that was
+ *     visible once was never hidden again.</li>
  * </ul>
  *
  * <p>NO COMPILE DEPENDENCY ON VOXY: everything is reflection, resolved by name at runtime and
@@ -135,6 +142,13 @@ public final class VoxyOcclusion {
     private static Field fVpCamX;
     private static Field fVpCamY;
     private static Field fVpCamZ;
+    // Merge-only (VoxyPerPixel), resolved on first use so a Voxy build without them still gets the cull.
+    private static Field fVpProjection;        // Viewport.projection (Voxy's own perspective)
+    private static Field fVpVanillaProjection; // Viewport.vanillaProjection (Minecraft's projection)
+    // Voxy's Iris pipeline draws its see-through LOD (water, ice, stained glass) into fbTranslucent, over a copy of
+    // the opaque LOD depth made the same frame, with depth writes on. Looked up per pipeline class; null = none.
+    private static Class<?> fbTranslucentOwner;
+    private static Field fFbTranslucent;       // IrisVoxyRenderPipeline.fbTranslucent (public)
 
     // Cached reflective handle to IrisApi.getInstance().isShaderPackInUse() -- no hard dep on Iris.
     private static boolean irisResolved;
@@ -148,7 +162,7 @@ public final class VoxyOcclusion {
      * True when a shaderpack is active (Iris). Resolved reflectively against the stable Iris v0 API;
      * if Iris is absent or anything fails we report "no shaders" and the cull stays down.
      */
-    private static boolean shadersActive() {
+    static boolean shadersActive() {
         if (!irisResolved) {
             irisResolved = true;
             try {
@@ -170,6 +184,38 @@ public final class VoxyOcclusion {
         }
     }
 
+    // Voxy-present probe for the VS-VOXY-ORDER ship draw deferral (fabric MixinRenderSectionManager). Kept
+    // apart from `failed`: the draw order only needs to know that Voxy will run its LOD pass, even on a Voxy
+    // build where the cull's deeper reflective handles don't resolve.
+    private static boolean voxyProbeDone = false;
+    private static Method voxyRenderSystemGetter; // LevelRenderer.voxy$getRenderSystem(); null = Voxy absent
+
+    /**
+     * True when Voxy is installed and its render system exists, i.e. Voxy's {@code drawChunkLayer(solid)}
+     * hook will run its LOD pass this frame -- so ship opaque terrain must be drawn after it.
+     */
+    public static boolean isVoxyRendering(final LevelRenderer levelRenderer) {
+        if (levelRenderer == null) {
+            return false;
+        }
+        if (!voxyProbeDone) {
+            voxyProbeDone = true;
+            try {
+                voxyRenderSystemGetter = levelRenderer.getClass().getMethod("voxy$getRenderSystem");
+            } catch (final NoSuchMethodException notVoxy) {
+                voxyRenderSystemGetter = null;
+            }
+        }
+        if (voxyRenderSystemGetter == null) {
+            return false;
+        }
+        try {
+            return voxyRenderSystemGetter.invoke(levelRenderer) != null;
+        } catch (final Throwable ignored) {
+            return false;
+        }
+    }
+
     /**
      * Whether [ship] should be skipped this frame because it is fully hidden behind Voxy LOD terrain.
      * Cheap cached front-end over {@link #isOccludedByLod}: the real verdict (a synchronous GPU depth
@@ -182,11 +228,16 @@ public final class VoxyOcclusion {
         if (failed || levelRenderer == null || ship == null) {
             return false;
         }
+        // Per-pixel LOD occlusion is live: ships draw and depth-test against the merged LOD depth, so a partly
+        // hidden ship is clipped where the LOD covers it instead of being culled whole.
+        if (VoxyPerPixel.isReplacingCull()) {
+            return false;
+        }
         // VANILLA STAND-DOWN (ported 1.21.11 fix): without a shaderpack this cull must not run. Voxy's
-        // vanilla pipeline blits LOD depth into the main framebuffer itself (ships depth-test against
-        // LOD natively), AND it copies real MC terrain depth into the buffer sampled here -- the
-        // samples would read the real floor between camera and ship as "LOD in front" -> whole-ship
-        // false positives whenever the camera is near the ground.
+        // vanilla pipeline blits LOD depth into the main framebuffer itself (ships, drawn after Voxy's
+        // pass -- VS-VOXY-ORDER -- depth-test against LOD natively), AND it writes depth 0 into the buffer
+        // sampled here under real MC terrain -- the samples would read the real floor between camera and
+        // ship as "LOD in front" -> whole-ship false positives whenever the camera is near the ground.
         if (!shadersActive()) {
             if (!loggedVanillaStandDown) {
                 loggedVanillaStandDown = true;
@@ -366,6 +417,113 @@ public final class VoxyOcclusion {
         }
     }
 
+    /** What {@link VoxyPerPixel} needs for one merge: Voxy's LOD depth texture, its size, and projection scalars. */
+    public static final class MergeParams {
+        public int voxyDepthTex;
+        public int viewportW;
+        public int viewportH;
+        public float projM22;
+        public float projM32;
+        public float vanM22;
+        public float vanM32;
+    }
+
+    private static final MergeParams MERGE = new MergeParams();
+
+    /**
+     * Resolve the data for {@link VoxyPerPixel}'s merge, but ONLY on the main pass (Voxy's viewport is null in
+     * the Iris shadow pass). Returns a shared, reused instance (render thread only), or null when not
+     * applicable, not ready, or Voxy is absent. Never disables the cull: a failure here only means no merge.
+     */
+    public static MergeParams mainPassMergeParams(final LevelRenderer levelRenderer) {
+        if (failed || levelRenderer == null) {
+            return null;
+        }
+        try {
+            if (mGetRenderSystem == null) {
+                try {
+                    mGetRenderSystem = levelRenderer.getClass().getMethod("voxy$getRenderSystem");
+                } catch (final NoSuchMethodException notVoxy) {
+                    return null;
+                }
+            }
+            final Object vrs = mGetRenderSystem.invoke(levelRenderer);
+            if (vrs == null) {
+                return null;
+            }
+            if (!resolved) {
+                resolveHandles(vrs);
+                if (!resolved) {
+                    return null;
+                }
+            }
+            final Object viewport = mGetViewport.invoke(vrs);
+            if (viewport == null) {
+                return null; // Iris shadow pass / not the main pass
+            }
+            final Object pipeline = fPipeline.get(vrs);
+            if (pipeline == null) {
+                return null;
+            }
+            final Object fb = fFb.get(pipeline);
+            if (fb == null) {
+                return null;
+            }
+            // Prefer the depth that also holds Voxy's see-through LOD. LOD water is drawn there, so merging it lets
+            // the water surface hide the underwater part of a far hull, as real water does up close. Without it
+            // the merged depth under LOD water was the sea floor and a far hull showed whole, keel and all.
+            // (With the pack deferring Voxy's translucents this is still just the same-frame opaque copy.)
+            final Object fbTrans = translucentFb(pipeline);
+            Object depthTex = fbTrans != null ? mGetDepthTex.invoke(fbTrans) : null;
+            if (depthTex == null) {
+                depthTex = mGetDepthTex.invoke(fb);
+            }
+            if (depthTex == null) {
+                return null;
+            }
+            if (fVpProjection == null || fVpVanillaProjection == null) {
+                fVpProjection = viewport.getClass().getField("projection");
+                fVpVanillaProjection = viewport.getClass().getField("vanillaProjection");
+            }
+            final Matrix4f proj = (Matrix4f) fVpProjection.get(viewport);
+            final Matrix4f van = (Matrix4f) fVpVanillaProjection.get(viewport);
+            MERGE.voxyDepthTex = fTexId.getInt(depthTex);
+            MERGE.viewportW = fVpWidth.getInt(viewport);
+            MERGE.viewportH = fVpHeight.getInt(viewport);
+            MERGE.projM22 = proj.m22();
+            MERGE.projM32 = proj.m32();
+            MERGE.vanM22 = van.m22();
+            MERGE.vanM32 = van.m32();
+            if (MERGE.voxyDepthTex <= 0 || MERGE.viewportW <= 0 || MERGE.viewportH <= 0) {
+                return null;
+            }
+            return MERGE;
+        } catch (final Throwable t) {
+            return null;
+        }
+    }
+
+    /** Voxy's translucent LOD framebuffer, or null when this pipeline has none (no shaders, older Voxy). */
+    private static Object translucentFb(final Object pipeline) {
+        final Class<?> cls = pipeline.getClass();
+        if (cls != fbTranslucentOwner) {
+            fbTranslucentOwner = cls;
+            try {
+                fFbTranslucent = cls.getField("fbTranslucent");
+            } catch (final NoSuchFieldException none) {
+                fFbTranslucent = null;
+            }
+        }
+        if (fFbTranslucent == null) {
+            return null;
+        }
+        try {
+            return fFbTranslucent.get(pipeline);
+        } catch (final Throwable t) {
+            return null;
+        }
+    }
+
     private static void resolveHandles(final Object vrs) throws Exception {
         mGetViewport = vrs.getClass().getMethod("getViewport");
         fPipeline = vrs.getClass().getDeclaredField("pipeline");
@@ -381,6 +539,12 @@ public final class VoxyOcclusion {
         }
         mGetDepthTex = fb.getClass().getMethod("getDepthTex");
         final Object depthTex = mGetDepthTex.invoke(fb);
+        if (depthTex == null) {
+            // Not allocated until Voxy's first main-pass render. Turning shaders on rebuilds Voxy's pipeline, and
+            // the first call then comes from the Iris shadow pass, before that render. Retry later (this used to
+            // throw and switch the cull off for the rest of the session).
+            return;
+        }
         fTexId = depthTex.getClass().getDeclaredField("id");
         fTexId.setAccessible(true);
         final Object viewport = mGetViewport.invoke(vrs);

@@ -20,6 +20,7 @@
     "compat.connectiblechains.client.MixinChainKnotEntityRenderer",
     "compat.emf.MixinEMFAnimationEntityContext",
     "compat.emf.MixinEMFArmsAtHelm",
+    "compat.sodium.MixinSodiumWorldRendererShipOrder",
     "feature.command_suggestion_merge.MixinClientPacketListener",
     "feature.duplicate_keybindings.KeyMappingAccessor",
     "feature.duplicate_keybindings.MixinKeyMapping",
