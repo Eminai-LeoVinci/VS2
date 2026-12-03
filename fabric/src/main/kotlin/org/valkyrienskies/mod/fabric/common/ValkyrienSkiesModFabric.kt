@@ -9,6 +9,7 @@ import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback
 import net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents
 import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper
 import net.fabricmc.fabric.api.client.rendering.v1.EntityRendererRegistry
 import net.fabricmc.fabric.api.command.v2.ArgumentTypeRegistry
@@ -37,6 +38,7 @@ import net.minecraft.world.item.Item
 import net.minecraft.world.item.Item.Properties
 import net.minecraft.world.level.block.Block
 import org.valkyrienskies.mod.client.EmptyRenderer
+import org.valkyrienskies.mod.client.ShipCameraMemory
 import org.valkyrienskies.mod.client.ShipCameraZoom
 import org.valkyrienskies.mod.client.ShipDebugRender
 import org.valkyrienskies.mod.client.ShipGamepad
@@ -431,7 +433,12 @@ class ValkyrienSkiesModFabric : ModInitializer {
                 }
             }
             wasRidingShipMount = riding
+            ShipCameraMemory.tick(client)
         }
+
+        // Relog seated on a ship and the camera comes back as it was (see ShipCameraMemory).
+        ClientPlayConnectionEvents.JOIN.register { _, _, client -> ShipCameraMemory.onJoin(client) }
+        ClientPlayConnectionEvents.DISCONNECT.register { _, _ -> ShipCameraMemory.onDisconnect() }
 
         // Per-frame thin blue oriented wireframe of each ship's influence border, gated on the
         // "/vs influence-border <bool>" toggle above (ShipDebugRender.influenceBorder).

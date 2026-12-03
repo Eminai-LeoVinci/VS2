@@ -43,6 +43,9 @@ public abstract class MixinServerPlayer extends Player {
     @Unique private Vector3d vs$reconnectPosInShip = null;
     @Unique private int vs$reconnectTicksWaited = 0;
 
+    // Written for a player who logs out still auto-seated (a rider is never on the ground).
+    @Unique private static final String VS_SEATED = "vs:LoggedOutSeated";
+
     public MixinServerPlayer(final Level level, final BlockPos blockPos, final float f,
         final GameProfile gameProfile) {
         super(level, blockPos, f, gameProfile);
@@ -55,6 +58,8 @@ public abstract class MixinServerPlayer extends Player {
             return;
         if (!compoundTag.contains("LastShipId"))
             return; // Player did not disconnect off of any ship
+        if (!compoundTag.getBoolean(VS_SEATED) && !vs$loggedOutStanding())
+            return; // Falling, gliding or flying: come back doing exactly that, not sat down in mid-air
         vs$reconnectShipId = compoundTag.getLong("LastShipId");
         vs$reconnectPosInShip = new Vector3d(
             compoundTag.getDouble("RelativeShipX"),
@@ -104,6 +109,15 @@ public abstract class MixinServerPlayer extends Player {
         }
     }
 
+    /**
+     * Only a player who logged out standing on the deck (or seated) comes back seated. The save has already been
+     * read into this player by now: on-ground, elytra and creative-flight state are the logout state.
+     */
+    @Unique
+    private boolean vs$loggedOutStanding() {
+        return onGround() && !isFallFlying() && !getAbilities().flying;
+    }
+
     @Inject(method = "addAdditionalSaveData", at = @At("RETURN"))
     void vs$rememberLastShip(final CompoundTag compoundTag, final CallbackInfo ci) {
         // Case 1: logging out while still auto-seated (never stood). A mounted passenger is NOT "being dragged",
@@ -117,6 +131,7 @@ public abstract class MixinServerPlayer extends Player {
             compoundTag.putDouble("RelativeShipX", seat.getDriveRelPos().x);
             compoundTag.putDouble("RelativeShipY", seat.getDriveRelPos().y);
             compoundTag.putDouble("RelativeShipZ", seat.getDriveRelPos().z);
+            compoundTag.putBoolean(VS_SEATED, true);
             return;
         }
 
