@@ -173,6 +173,12 @@ public abstract class MixinLivingEntitySleep {
         // Sleeping non-player mob: zero velocity and skip travel so gravity/move never run.
         // EntityDragger's per-tick setPos re-anchor (composes with zero deltaMovement) carries
         // it with the moving bed.
+        //
+        // travel() is also where the walk animation is updated (it ends in calculateEntityAnimation), so skipping it
+        // froze a villager's legs mid-stride if he lay down walking: the renderer blends this tick's leg speed with
+        // last tick's, and with the two stuck apart the legs flickered every frame until the villager was reloaded.
+        // Settle both to zero here instead.
+        self.walkAnimation.update(0.0F, 1.0F, 1.0F);
         self.setDeltaMovement(Vec3.ZERO);
         ci.cancel();
     }

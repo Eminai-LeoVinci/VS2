@@ -10,6 +10,7 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.pathfinder.Path;
 import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.VoxelShape;
 import org.joml.Matrix4dc;
 import org.joml.Vector3d;
 import org.joml.Vector3dc;
@@ -62,7 +63,9 @@ public class MixinPathNavigation {
     private Long vs$buildShipId = null;
 
     // A ship-dragged mob's wantedY must not be snapped to the world floor (which sits far below the deck) -- that
-    // drags its move target off the ship. Keep the requested Y as-is for mobs currently riding a ship.
+    // drags its move target off the ship. Measure the deck under the waypoint instead. The raw waypoint Y is a whole
+    // block height, so on a deck between whole heights (a slab deck, or a ship not sitting on the block grid) it read
+    // as a step up and the mob jumped with every move. Real steps up still read as steps.
     @Inject(method = "getGroundY(Lnet/minecraft/world/phys/Vec3;)D", at = @At("HEAD"), cancellable = true)
     private void vs$bypassGroundSnapForShipMobs(Vec3 vec3, CallbackInfoReturnable<Double> cir) {
         if (!VSGameConfig.SERVER.getAiOnShips()) {
@@ -70,8 +73,40 @@ public class MixinPathNavigation {
         }
         if (this.mob instanceof IEntityDraggingInformationProvider dragProvider
             && dragProvider.getDraggingInformation().isEntityBeingDraggedByAShip()) {
-            cir.setReturnValue(vec3.y);
+            cir.setReturnValue(vs$deckY(dragProvider.getDraggingInformation().getLastShipStoodOn(), vec3));
         }
+    }
+
+    // The top of the ship block under a waypoint, in world Y: the waypoint's own cell first (a slab or stair step the
+    // feet will stand in), then the one under it. The raw waypoint Y when neither has collision.
+    @Unique
+    private double vs$deckY(final Long shipId, final Vec3 waypoint) {
+        final Ship ship = shipId == null ? null : VSGameUtilsKt.getAllShips(this.level).getById(shipId);
+        if (ship == null) {
+            return waypoint.y;
+        }
+        final Vector3dc under = ship.getTransform().getWorldToShip()
+            .transformPosition(new Vector3d(waypoint.x, waypoint.y - 0.5, waypoint.z), new Vector3d());
+        final BlockPos below = BlockPos.containing(under.x(), under.y(), under.z());
+        double top = vs$collisionTop(below.above());
+        if (Double.isNaN(top)) {
+            top = vs$collisionTop(below);
+        }
+        if (Double.isNaN(top)) {
+            return waypoint.y;
+        }
+        return ship.getTransform().getShipToWorld()
+            .transformPosition(new Vector3d(under.x(), top, under.z()), new Vector3d()).y();
+    }
+
+    @Unique
+    private double vs$collisionTop(final BlockPos pos) {
+        final BlockState state = this.level.getBlockState(pos);
+        if (state.isAir()) {
+            return Double.NaN;
+        }
+        final VoxelShape shape = state.getCollisionShape(this.level, pos);
+        return shape.isEmpty() ? Double.NaN : pos.getY() + shape.max(Direction.Axis.Y);
     }
 
     @WrapOperation(method = "moveTo(DDDD)Z", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/ai/navigation/PathNavigation;createPath(DDDI)Lnet/minecraft/world/level/pathfinder/Path;"))
@@ -226,9 +261,8 @@ public class MixinPathNavigation {
     }
 
     // Map a frozen build-time WORLD node to its LIVE world position: local = T_build.worldToShip(N); then
-    // live = shipNow.shipToWorld(local). X/Z track the deck; keep Y from the node (the getGroundY bypass already
-    // returns the requested Y unchanged for ship mobs, so we re-anchor Y too for a consistent deck-local target
-    // -- it does not fight the bypass, which only suppresses world-floor snapping).
+    // live = shipNow.shipToWorld(local). X/Z track the deck; Y is re-anchored too for a consistent deck-local
+    // target; getGroundY then measures the deck under the re-anchored point (see vs$deckY).
     @Unique
     private Vec3 vs$reanchor(final Vec3 worldNode) {
         final Ship shipNow = VSGameUtilsKt.getAllShips(this.level).getById(vs$buildShipId);
