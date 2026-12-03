@@ -210,6 +210,7 @@
     "mod_compat.optifine_vanilla.MixinLevelRenderer",
     "mod_compat.sodium.MixinChunkTracker",
     "mod_compat.sodium.MixinDefaultChunkRenderer",
+    "mod_compat.sodium.MixinOcclusionCuller",
     "mod_compat.sodium.MixinRenderSection",
     "mod_compat.sodium.MixinRenderSectionManager",
     "mod_compat.sodium.MixinSodiumWorldRenderer",
