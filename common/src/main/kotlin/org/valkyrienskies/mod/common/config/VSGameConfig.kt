@@ -277,6 +277,13 @@ object VSGameConfig {
         var shipsDestroyPlants = true
 
         @ConfigEntry(
+            description = "Whether snow settles on ships in snowy weather, like on any other ground. Off keeps " +
+                "every ship clear of it. Flip it live with /vs snow-accumulation on|off; /vs desnow clears what " +
+                "has already settled."
+        )
+        var snowOnShips = true
+
+        @ConfigEntry(
             description = "By default, the vanilla server prevents block interacts past a certain distance " +
                 "to prevent cheat clients from breaking blocks halfway across the map. " +
                 "This approach breaks down in the face of extremely large ships, " +
