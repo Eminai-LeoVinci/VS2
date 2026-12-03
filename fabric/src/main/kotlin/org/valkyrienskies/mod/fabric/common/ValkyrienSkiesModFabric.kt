@@ -9,6 +9,7 @@ import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback
 import net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents
 import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper
 import net.fabricmc.fabric.api.client.rendering.v1.EntityRendererRegistry
 import net.fabricmc.fabric.api.command.v2.ArgumentTypeRegistry
@@ -39,6 +40,7 @@ import net.minecraft.world.item.Item
 import net.minecraft.world.item.Item.Properties
 import net.minecraft.world.level.block.Block
 import org.valkyrienskies.mod.client.EmptyRenderer
+import org.valkyrienskies.mod.client.ShipCameraMemory
 import org.valkyrienskies.mod.client.ShipCameraZoom
 import org.valkyrienskies.mod.client.ShipDebugRender
 import org.valkyrienskies.mod.client.ShipGamepad
@@ -155,10 +157,10 @@ class ValkyrienSkiesModFabric : ModInitializer {
         // fcap RENAMED this API between the 1.21.1 and 1.21.11 lines: v4's
         // neoforge.v4.NeoForgeConfigRegistry and NeoForgeModConfigEvents became v5's
         // v5.ConfigRegistry and v5.ModConfigEvents. The port kept importing v4, which the
-        // shipped 21.11.x jar does not carry, so this threw NoClassDefFoundError on every
-        // launch and the catch below quietly dropped EVERY core setting to its compiled-in
-        // default -- physics threading included. The catch stays as a real safety net, for a
-        // user genuinely running without fcap installed at all.
+        // shipped 21.11.x jar does not carry, so this threw on every launch and the catch below
+        // quietly dropped EVERY core setting to its compiled-in default -- physics threading
+        // included, which is what left the physics thread stepping at a rate that does not
+        // divide the game tick. The catch stays, for a user genuinely running without fcap.
         val modId = ValkyrienSkiesMod.MOD_ID
         try {
             ConfigRegistry.INSTANCE.register(modId, ModConfig.Type.STARTUP, VSConfigUpdater.CORE_SERVER_SPEC, "valkyrienskies-core-server.toml")
@@ -458,7 +460,12 @@ class ValkyrienSkiesModFabric : ModInitializer {
                 }
             }
             wasRidingShipMount = riding
+            ShipCameraMemory.tick(client)
         }
+
+        // Relog seated on a ship and the camera comes back as it was (see ShipCameraMemory).
+        ClientPlayConnectionEvents.JOIN.register { _, _, client -> ShipCameraMemory.onJoin(client) }
+        ClientPlayConnectionEvents.DISCONNECT.register { _, _ -> ShipCameraMemory.onDisconnect() }
 
         // Per-frame thin blue oriented wireframe of each ship's influence border, gated on the
         // "/vs influence-border <bool>" toggle above (ShipDebugRender.influenceBorder). Drawn via a

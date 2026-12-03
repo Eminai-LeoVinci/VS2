@@ -51,6 +51,12 @@ object ShipCameraZoom {
         multiplier = (getMultiplier() - notches * step).coerceIn(minZoom, maxZoom)
     }
 
+    /** Put back a remembered zoom after a relog (see ShipCameraMemory). */
+    @JvmStatic
+    fun restore(zoom: Double) {
+        multiplier = zoom.coerceIn(minZoom, maxZoom)
+    }
+
     @JvmStatic
     fun reset() {
         multiplier = minZoom

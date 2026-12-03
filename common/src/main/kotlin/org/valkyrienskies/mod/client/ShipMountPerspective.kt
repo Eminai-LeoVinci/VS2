@@ -45,6 +45,13 @@ object ShipMountPerspective {
         shipView = false
     }
 
+    /** Put back a remembered camera after a relog (see ShipCameraMemory). The ship view sits on the front slot. */
+    @JvmStatic
+    fun restore(mc: Minecraft, type: CameraType, shipView: Boolean) {
+        this.shipView = shipView && type == CameraType.THIRD_PERSON_FRONT
+        withVanillaToggleParity(mc) { mc.options.cameraType = type }
+    }
+
     /**
      * Per-tick invariant while mounted: the virtual slot is only valid on top of a plain
      * THIRD_PERSON_FRONT. If another mod's hotkey switched the camera type or engaged Shoulder
