@@ -220,6 +220,7 @@
     "mod_compat.vanilla_renderer.MixinViewAreaVanilla",
     "mod_compat.voxy.MixinIrisLodDepthRestore",
     "mod_compat.voxy.MixinVoxyIngestShipyardGuard",
+    "mod_compat.voxy.MixinVoxyChunkBoundOutside",
     "realms.MixinRealmsConnect",
     "world.level.lighting.MixinSkyLightSectionStorage"
   ],
