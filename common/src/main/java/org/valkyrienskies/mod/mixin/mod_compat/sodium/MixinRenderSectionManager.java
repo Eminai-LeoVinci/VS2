@@ -51,6 +51,13 @@ public abstract class MixinRenderSectionManager implements RenderSectionManagerD
         return shipRenderLists;
     }
 
+    @Override
+    public boolean vs_hasRenderSection(final int x, final int y, final int z) {
+        // getRenderSection reads sectionByPosition, the map isOutOfGraph asks with containsKey. Sodium never
+        // stores null there, so "not null" and "contains" agree.
+        return getRenderSection(x, y, z) != null;
+    }
+
     @Shadow
     @Final
     private ClientLevel level;

@@ -1,11 +1,14 @@
 package org.valkyrienskies.mod.compat;
 
 import net.caffeinemc.mods.sodium.api.texture.SpriteUtil;
+import net.caffeinemc.mods.sodium.client.render.SodiumWorldRenderer;
 import net.caffeinemc.mods.sodium.client.render.chunk.map.ChunkStatus;
 import net.caffeinemc.mods.sodium.client.render.chunk.map.ChunkTrackerHolder;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import org.valkyrienskies.mod.mixin.ValkyrienCommonMixinConfigPlugin;
+import org.valkyrienskies.mod.mixin.mod_compat.sodium.SodiumWorldRendererAccessor;
+import org.valkyrienskies.mod.mixinducks.mod_compat.sodium.RenderSectionManagerDuck;
 
 public class SodiumCompat {
 
@@ -50,6 +53,22 @@ public class SodiumCompat {
         if (ValkyrienCommonMixinConfigPlugin.getVSRenderer() == VSRenderer.SODIUM) {
             ChunkTrackerHolder.get(level).onChunkStatusRemoved(x, z, ChunkStatus.FLAG_HAS_BLOCK_DATA);
         }
+    }
+
+    /**
+     * (N44) Sodium's render graph for the current level, or null without Sodium or before it has one. The graph
+     * holds a render section for every section of every chunk Sodium counts as ready to draw.
+     */
+    public static RenderSectionManagerDuck renderGraph() {
+        if (ValkyrienCommonMixinConfigPlugin.getVSRenderer() != VSRenderer.SODIUM) {
+            return null;
+        }
+        final SodiumWorldRenderer worldRenderer = SodiumWorldRenderer.instanceNullable();
+        if (worldRenderer == null) {
+            return null;
+        }
+        final Object manager = ((SodiumWorldRendererAccessor) worldRenderer).valkyrienskies$getRenderSectionManager();
+        return manager instanceof RenderSectionManagerDuck graph ? graph : null;
     }
 
 }

@@ -29,6 +29,7 @@ import org.valkyrienskies.mod.common.config.VSClientConfig;
 import org.valkyrienskies.mod.common.util.EntityDragger;
 import org.valkyrienskies.mod.common.util.EntityDraggingInformation;
 import org.valkyrienskies.mod.common.util.IEntityDraggingInformationProvider;
+import org.valkyrienskies.mod.compat.voxy.VoxyLodOnly;
 
 @Mixin(GameRenderer.class)
 public abstract class MixinGameRenderer {
@@ -192,6 +193,16 @@ public abstract class MixinGameRenderer {
     )
     private void valkyrienskies$mountCameraToShip(final DeltaTracker deltaTracker, final CallbackInfo ci) {
         valkyrienskies$applyShipMountCamera(deltaTracker);
+    }
+
+    // (N44) Decide once per frame whether Voxy draws LOD only (VoxyLodOnly). GameRenderer.render calls
+    // updateCamera and then renderLevel, so the ship camera is already placed here. Every reader of the answer
+    // runs later, inside LevelRenderer.renderLevel, so the answer cannot change part way through a frame.
+    // Non-required like the Voxy hooks. VoxyLodOnly logs "Watching the ship camera" once, on the first frame
+    // in the ship view, which proves it runs.
+    @Inject(method = "renderLevel", at = @At("HEAD"), require = 0)
+    private void valkyrienskies$latchVoxyLodOnly(final DeltaTracker deltaTracker, final CallbackInfo ci) {
+        VoxyLodOnly.latchFrame(this.minecraft, this.mainCamera);
     }
 
     @org.spongepowered.asm.mixin.Unique
