@@ -2,6 +2,7 @@ package org.valkyrienskies.mod.mixin.mod_compat.sodium;
 
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.mojang.logging.LogUtils;
 import java.util.ArrayDeque;
 import java.util.Map;
 import java.util.WeakHashMap;
@@ -121,5 +122,38 @@ public abstract class MixinRenderSectionManager implements RenderSectionManagerD
     @Inject(at = @At("TAIL"), method = "resetRenderLists")
     private void afterResetLists(final CallbackInfo ci) {
         shipRenderLists.clear();
+    }
+
+    @Shadow
+    private boolean needsGraphUpdate;
+
+    @Unique
+    private static boolean vs$loggedKeptRebuild; // one-shot latest.log marker that a dropped rebuild was kept
+
+    /**
+     * Sodium 0.6 ignores a rebuild request for a section whose first build hasn't finished (scheduleRebuild only
+     * acts on {@code isBuilt()} sections). That first build copied the section's blocks when it started, so a
+     * change that lands while it runs -- the rest of a ship chunk, its light, a block update -- is never drawn,
+     * and the section keeps whatever the copy held (often nothing) until some later block change inside it. For
+     * ship sections the request is kept: queued as a rebuild, it runs once the first build is done, and it reads
+     * fresh blocks because scheduleRebuild has already dropped the cached copy.
+     */
+    @Inject(at = @At("TAIL"), method = "scheduleRebuild")
+    private void vs$keepShipRebuildDuringFirstBuild(final int x, final int y, final int z, final boolean important,
+        final CallbackInfo ci) {
+        final RenderSection section = this.getRenderSection(x, y, z);
+        if (section == null || section.isBuilt() || section.isDisposed() || section.getPendingUpdate() != null) {
+            return; // absent, or already handled by Sodium: built, or still queued for its first build
+        }
+        if (!VSGameUtilsKt.isChunkInShipyard(this.level, x, z)) {
+            return;
+        }
+        section.setPendingUpdate(ChunkUpdateType.REBUILD);
+        this.needsGraphUpdate = true;
+        if (!vs$loggedKeptRebuild) {
+            vs$loggedKeptRebuild = true;
+            LogUtils.getLogger().info("[vs sodium] kept a ship-section rebuild that Sodium would have dropped (its "
+                + "first build was still running) at section {} {} {}", x, y, z);
+        }
     }
 }

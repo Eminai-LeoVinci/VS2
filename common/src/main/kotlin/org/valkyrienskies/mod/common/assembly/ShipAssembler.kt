@@ -215,23 +215,28 @@ object ShipAssembler {
             minStructurePos, maxStructurePos
         )
 
+        //structure template builds from a corner, so offset center of plot so that structure's center and center of
+        //plot roughly align
+        val cornerOfShip = Vector3d(toCenter)
+            .sub(offset)
+            .ceil()
+            .let { BlockPos(
+                it.x.toInt(),
+                it.y.toInt(),
+                it.z.toInt(),
+            ) }
+
         // ========== Pause Chunk Updates
 
-        val toChunkCenter = ChunkPos(toCenter.x.toInt() shr 4, toCenter.z.toInt() shr 4)
-
-        val fromChunkX = ((minStructurePos.x + maxStructurePos.x) / 2) shr 4
-        val fromChunkZ = ((minStructurePos.z + maxStructurePos.z) / 2) shr 4
-
-        val deltaX = fromChunkX - toChunkCenter.x
-        val deltaZ = fromChunkZ - toChunkCenter.z
-
-        val chunksToBeUpdated = mutableMapOf<ChunkPos, Pair<ChunkPos, ChunkPos>>()
-        getDistinctChunksFromBlockPosSet(blocks).forEach { sourcePos ->
-            val destPos = ChunkPos(sourcePos.x - deltaX, sourcePos.z - deltaZ)
-            chunksToBeUpdated[sourcePos] = Pair(sourcePos, destPos)
+        // Every source chunk, and every shipyard chunk a block really lands in. The blocks move by whole BLOCKS (to
+        // cornerOfShip), so one source chunk can spill into two shipyard chunks per axis. Shifting the source chunks
+        // by whole chunks instead, as this used to, missed some of those and named others that get no block at all --
+        // and an empty one never loads, so the wait below ran its full 3 s while the client held every update back,
+        // leaving a half-drawn ship until it timed out.
+        val destChunks = blocks.mapTo(LinkedHashSet()) {
+            ChunkPos((cornerOfShip.x + it.x - minStructurePos.x) shr 4, (cornerOfShip.z + it.z - minStructurePos.z) shr 4)
         }
-        val chunkPairs = chunksToBeUpdated.values.toList()
-        val chunkPoses = chunkPairs.flatMap { it.toList() }
+        val chunkPoses = (getDistinctChunksFromBlockPosSet(blocks) + destChunks).toList()
         val chunkPosesJOML = chunkPoses.map { it.toJOML() }
 
         level.players().forEach { player ->
@@ -267,17 +272,6 @@ object ShipAssembler {
             }
         }
         // ========== Placing New Blocks
-
-        //structure template builds from a corner, so offset center of plot so that structure's center and center of
-        //plot roughly align
-        val cornerOfShip = Vector3d(toCenter)
-            .sub(offset)
-            .ceil()
-            .let { BlockPos(
-                it.x.toInt(),
-                it.y.toInt(),
-                it.z.toInt(),
-            ) }
 
         val centerOfShip = cornerOfShip.toJOMLD().add(offset)
 
