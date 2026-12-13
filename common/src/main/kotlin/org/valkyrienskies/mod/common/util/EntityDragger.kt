@@ -45,8 +45,12 @@ object EntityDragger {
     /**
      * Drag these entities with the ship they're standing on.
      */
-    fun dragEntitiesWithShips(entities: Iterable<Entity>, preTick: Boolean = false) {
-        for (entity in entities) {
+    fun dragEntitiesWithShips(entities: Iterable<Entity?>, preTick: Boolean = false) {
+        // Walk a copy, never the level's live entity map. Dragging moves entities with setPos, and a non-player
+        // carried into a section that isn't loaded stops being tracked, which takes it out of that map in the
+        // middle of this loop. The map shifts its slots when an entry leaves, so the live iterator could hand back
+        // an emptied slot as a null entity and crash the server tick.
+        for (entity in entities.toList()) {
             // A removed entity must never be dragged, and moving one is not merely pointless -- it
             // corrupts the level's own bookkeeping. setPos asks the entity's old section to hand it over,
             // the section no longer holds it because removal already took it out, and the handover indexes
@@ -58,7 +62,7 @@ object EntityDragger {
             // killed earlier in the same tick is still in that iterable and still carries its dragging
             // information -- and a busy deck removes entities constantly: seats killed as gun crews stand
             // down, crew discarded into a bottle, casualties.
-            if (entity.isRemoved) continue
+            if (entity == null || entity.isRemoved) continue
             val entityDraggingInformation = (entity as? IEntityDraggingInformationProvider)?.draggingInformation ?: continue
 
             // === 2.4.115: Region-based gliding carry control ===
