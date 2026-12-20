@@ -12,6 +12,7 @@ import net.caffeinemc.mods.sodium.client.render.chunk.terrain.TerrainRenderPass;
 import net.caffeinemc.mods.sodium.client.render.viewport.CameraTransform;
 import net.minecraft.client.Minecraft;
 import org.joml.Matrix4f;
+import org.joml.Vector3d;
 import org.joml.Vector3dc;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -87,20 +88,44 @@ public class MixinRenderSectionManager implements ShipOpaqueDrawOrderDuck {
     @Unique
     private void vs$renderShips(final ChunkRenderMatrices matrices, final TerrainRenderPass pass,
         final double camX, final double camY, final double camZ, final CommandList commandList) {
+        // VS-SHIP-FOG (0.1.4): asked once per pass, not once per ship (it is a reflective Iris call).
+        final boolean shaderPack = VoxyOcclusion.shadersActive();
         ((RenderSectionManagerDuck) this).vs_getShipRenderLists().forEach((ship, renderList) -> {
             // VS-VOXY-OCCLUSION: skip a ship fully hidden behind Voxy LOD terrain (cached verdict,
             // Iris-only, self-disables without Voxy -- see VoxyOcclusion).
             if (VoxyOcclusion.isShipOccluded(Minecraft.getInstance().levelRenderer, ship)) {
                 return;
             }
+            // VS-SHIP-FOG (0.1.4): the ship-space point the hull is drawn relative to. Sodium takes the terrain
+            // fog distance from the vertex position BEFORE the model-view matrix (block_layer_opaque.vsh:
+            // getFragDistance(u_FogShape, position), where position = vertex - this point), so this point is
+            // where the hull's fog is measured from. It used to be the ship's centre (getPositionInShip), so a
+            // hull fogged by its distance from her own middle: almost none near the camera, wherever the camera
+            // was, while her block entities (cannon barrels), mobs and the world around her fogged by the true
+            // camera distance. Under water a sinking ship's barrels went flat water-blue next to a crisp hull,
+            // and ships never faded at the render distance or under Blindness/Darkness.
+            // Now it is the CAMERA, seen in ship space. The picture does not move: T(-cam) * shipToWorld *
+            // T(camInShip) is just the ship's rotation and scale (the translations cancel, in doubles), so
+            // gl_Position is the same as before, and position becomes the camera-to-vertex offset in ship axes,
+            // i.e. the true camera distance (in ship units; cylindrical fog uses the ship's own axes, a tiny
+            // difference on a heeled ship). Precision is kept: the point is computed in doubles and Sodium's
+            // CameraTransform splits it into int + fraction for u_RegionOffset. Block face culling, the only
+            // other use of the CameraTransform, is already switched off for shipyard sections
+            // (MixinDefaultChunkRenderer). The Voxy-deferred draw (vs_endChunkLayer) comes through here too.
+            // With an Iris shaderpack the old centre stays: packs replace Sodium's shader, take their fog from
+            // the eye-space position (already right), and some read the raw pre-model-view position for
+            // world-position effects, which a different origin would shift. (The no-Sodium renderer,
+            // MixinLevelRendererVanilla, already draws ships relative to the camera in ship space.)
+            final Vector3dc origin = shaderPack
+                ? ship.getRenderTransform().getPositionInShip()
+                : ship.getRenderTransform().getWorldToShip().transformPosition(new Vector3d(camX, camY, camZ));
             final Matrix4f newModelView = new Matrix4f(matrices.modelView());
-            final Vector3dc center = ship.getRenderTransform().getPositionInShip();
-            VSClientGameUtils.transformRenderWithShip(ship.getRenderTransform(), newModelView, center.x(), center.y(),
-                center.z(), camX, camY, camZ);
+            VSClientGameUtils.transformRenderWithShip(ship.getRenderTransform(), newModelView, origin.x(), origin.y(),
+                origin.z(), camX, camY, camZ);
 
             final ChunkRenderMatrices newMatrices = new ChunkRenderMatrices(matrices.projection(), newModelView);
             this.chunkRenderer.render(newMatrices, commandList, renderList, pass,
-                new CameraTransform(center.x(), center.y(), center.z()));
+                new CameraTransform(origin.x(), origin.y(), origin.z()));
             commandList.close();
         });
     }

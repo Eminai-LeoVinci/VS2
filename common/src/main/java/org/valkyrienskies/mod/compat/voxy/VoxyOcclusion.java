@@ -161,8 +161,10 @@ public final class VoxyOcclusion {
     /**
      * True when a shaderpack is active (Iris). Resolved reflectively against the stable Iris v0 API;
      * if Iris is absent or anything fails we report "no shaders" and the cull stays down.
+     * Public since 0.1.4: the Sodium ship terrain draw (fabric MixinRenderSectionManager, VS-SHIP-FOG) keeps
+     * its old draw origin under a shaderpack.
      */
-    static boolean shadersActive() {
+    public static boolean shadersActive() {
         if (!irisResolved) {
             irisResolved = true;
             try {
