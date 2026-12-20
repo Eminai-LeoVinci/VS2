@@ -30,6 +30,7 @@ import org.valkyrienskies.core.api.ships.properties.ShipId
 import org.valkyrienskies.core.api.util.GameTickOnly
 import org.valkyrienskies.core.impl.config.VSCoreConfig
 import org.valkyrienskies.core.internal.ships.VsiServerShip
+import org.valkyrienskies.mod.common.VS2ChunkAllocator
 import org.valkyrienskies.mod.common.config.VSGameConfig
 import org.valkyrienskies.mod.common.dimensionId
 import org.valkyrienskies.mod.common.executeIf
@@ -48,8 +49,10 @@ import org.valkyrienskies.mod.common.util.SplittingDisablerAttachment
 import org.valkyrienskies.mod.common.util.toJOML
 import org.valkyrienskies.mod.common.util.toJOMLD
 import org.valkyrienskies.mod.common.vsCore
+import org.valkyrienskies.mod.common.world.VSTicketType
 import org.valkyrienskies.mod.common.yRange
 import org.valkyrienskies.mod.compat.voxy.VoxyLodRefresh
+import org.valkyrienskies.mod.mixin.accessors.server.level.ServerChunkCacheAccessor
 import org.valkyrienskies.mod.util.AIR
 import org.valkyrienskies.mod.util.StructureTemplateFillFromVoxelSet
 import org.valkyrienskies.mod.util.loadFromTag
@@ -101,6 +104,58 @@ object ShipAssembler {
             chunkSet.add(chunkPos)
         }
         return chunkSet
+    }
+
+    /**
+     * VS-SHIPYARD-STALL (0.1.4): the destination shipyard chunks of one move, ticketed up front.
+     *
+     * The stall (owner test 12-19, 1.21.11, render distance 16): releasing a bottled ship froze the server for
+     * 10-50 s. The first setBlock into each brand-new shipyard chunk inside placeInWorld did a blocking
+     * getChunk(FULL), and that chunk's generation tasks (no-ops for the shipyard, but still queued tasks, for a
+     * 23x23 pyramid of holders) sat at ticket level 33-44 behind every view-distance terrain task at level 31, in
+     * both C2ME's and vanilla's level-ordered worker queues. The ship only appeared once all queued world terrain
+     * was finished. The queue order is fixed in MixinChunkMapShipyard (vanilla worldgen),
+     * MixinThreadedLevelLightEngine (light) and fabric MixinC2meSchedulingManager (C2ME): shipyard work now runs
+     * first. This class adds the other half: all destination chunks (plus a one-chunk ring, which placeInWorld's
+     * edge shape updates read) load together under a short-lived [VSTicketType.SHIP_ASSEMBLY] ticket, instead of one
+     * blocking load per chunk, and they stay loaded through the post-assembly wait.
+     */
+    private class ShipyardPreload(val destChunks: List<ChunkPos>) {
+        fun awaitChunks(level: ServerLevel) {
+            // Already loading since preloadShipyardChunks; each getChunk only waits for what is still in flight.
+            for (cp in destChunks) {
+                level.getChunk(cp.x, cp.z)
+            }
+        }
+    }
+
+    /**
+     * VS-SHIPYARD-STALL (0.1.4): tickets every destination chunk that is in the shipyard, plus its one-chunk ring,
+     * with [VSTicketType.SHIP_ASSEMBLY] (radius 0, level 33, like SHIP_CHUNK), then runs the distance-manager
+     * updates so every chunk's load starts at once (the batch path's pattern). Returns null when nothing lands in
+     * the shipyard (a disassembly into the world), which keeps that path exactly as before.
+     */
+    @JvmStatic
+    private fun preloadShipyardChunks(level: ServerLevel, destChunks: Collection<ChunkPos>): ShipyardPreload? {
+        val shipyardDest = destChunks.filter { VS2ChunkAllocator.isChunkInShipyardCompanion(it.x, it.z) }
+        if (shipyardDest.isEmpty()) return null
+
+        val ticketed = LinkedHashSet<ChunkPos>()
+        for (cp in shipyardDest) {
+            for (dx in -1..1) {
+                for (dz in -1..1) {
+                    if (VS2ChunkAllocator.isChunkInShipyardCompanion(cp.x + dx, cp.z + dz)) {
+                        ticketed.add(ChunkPos(cp.x + dx, cp.z + dz))
+                    }
+                }
+            }
+        }
+        val chunkSource = level.chunkSource
+        for (cp in ticketed) {
+            chunkSource.addTicketWithRadius(VSTicketType.SHIP_ASSEMBLY, cp, 0)
+        }
+        (chunkSource as ServerChunkCacheAccessor).callRunDistanceManagerUpdates()
+        return ShipyardPreload(shipyardDest)
     }
 
     data class AssembleContext(val ship: ServerShip, val fromCenter: Vector3d, val toCenter: Vector3d)
@@ -212,24 +267,33 @@ object ShipAssembler {
             minStructurePos, maxStructurePos
         )
 
+        //structure template builds from a corner, so offset center of plot so that structure's center and center of
+        //plot roughly align
+        val cornerOfShip = Vector3d(toCenter)
+            .sub(offset)
+            .ceil()
+            .let { BlockPos(
+                it.x.toInt(),
+                it.y.toInt(),
+                it.z.toInt(),
+            ) }
+
         // ========== Pause Chunk Updates
 
-        val toChunkCenter = ChunkPos(toCenter.x.toInt() shr 4, toCenter.z.toInt() shr 4)
-
-        val fromChunkX = ((minStructurePos.x + maxStructurePos.x) / 2) shr 4
-        val fromChunkZ = ((minStructurePos.z + maxStructurePos.z) / 2) shr 4
-
-        val deltaX = fromChunkX - toChunkCenter.x
-        val deltaZ = fromChunkZ - toChunkCenter.z
-
-        val chunksToBeUpdated = mutableMapOf<ChunkPos, Pair<ChunkPos, ChunkPos>>()
-        getDistinctChunksFromBlockPosSet(blocks).forEach { sourcePos ->
-            val destPos = ChunkPos(sourcePos.x - deltaX, sourcePos.z - deltaZ)
-            chunksToBeUpdated[sourcePos] = Pair(sourcePos, destPos)
+        // Every source chunk, and every chunk a block really lands in. The blocks move by whole BLOCKS (to
+        // cornerOfShip), so one source chunk can spill into two destination chunks per axis. Shifting the source
+        // chunks by whole chunks instead, as this used to, missed some of those and named others that get no block
+        // at all -- and an empty one never loads, so the wait below ran its full 3 s ("Timed out waiting for chunks
+        // to start ticking after assembly!") while the client held every update back. Same fix as 1.21.1.
+        val destChunks = blocks.mapTo(LinkedHashSet()) {
+            ChunkPos((cornerOfShip.x + it.x - minStructurePos.x) shr 4, (cornerOfShip.z + it.z - minStructurePos.z) shr 4)
         }
-        val chunkPairs = chunksToBeUpdated.values.toList()
-        val chunkPoses = chunkPairs.flatMap { it.toList() }
+        val chunkPoses = (getDistinctChunksFromBlockPosSet(blocks) + destChunks).toList()
         val chunkPosesJOML = chunkPoses.map { it.toJOML() }
+
+        // VS-SHIPYARD-STALL (0.1.4): start loading every destination shipyard chunk NOW, all together, so they load
+        // while the old blocks are removed below instead of one blocking getChunk per chunk inside placeInWorld.
+        val shipyardPreload = preloadShipyardChunks(level, destChunks)
 
         level.players().forEach { player ->
             ASSEMBLY_LOGGER.debug("Pausing chunk updates for ${player.name}")
@@ -265,17 +329,6 @@ object ShipAssembler {
         }
         // ========== Placing New Blocks
 
-        //structure template builds from a corner, so offset center of plot so that structure's center and center of
-        //plot roughly align
-        val cornerOfShip = Vector3d(toCenter)
-            .sub(offset)
-            .ceil()
-            .let { BlockPos(
-                it.x.toInt(),
-                it.y.toInt(),
-                it.z.toInt(),
-            ) }
-
         val centerOfShip = cornerOfShip.toJOMLD().add(offset)
 
         val structureSettings = StructurePlaceSettings().addProcessor(
@@ -287,6 +340,10 @@ object ShipAssembler {
 
         structureSettings.rotationPivot = cornerOfShip
 
+        // VS-SHIPYARD-STALL (0.1.4): wait here, AFTER the old blocks are gone, for the destination shipyard chunks
+        // ticketed above. This keeps the old ordering, where the first blocking getChunk came inside placeInWorld,
+        // after the removal. (getChunk's managedBlock only runs chunk-cache tasks, not packets.)
+        shipyardPreload?.awaitChunks(level)
         VSAssemblyEvents.onPasteBeforeBlocksAreLoaded.emit(VSAssemblyEvents.OnPasteBeforeBlocksAreLoaded(level, fromShip, toShip, Pair(fromCenter, centerOfShip), eventData))
         template.placeInWorld(level, cornerOfShip, cornerOfShip, structureSettings, level.random, Block.UPDATE_CLIENTS)
 

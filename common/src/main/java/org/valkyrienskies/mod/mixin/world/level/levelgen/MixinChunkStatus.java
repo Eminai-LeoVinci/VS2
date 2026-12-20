@@ -14,10 +14,21 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import org.valkyrienskies.mod.common.VS2ChunkAllocator;
 
+/**
+ * Skips every worldgen stage for shipyard chunks (they are empty space for ship blocks).
+ *
+ * VS-SHIPYARD-STALL (0.1.4): shipyard chunk tasks now run AHEAD of world terrain in both chunk
+ * systems (MixinChunkMapShipyard, fabric MixinC2meSchedulingManager), which is only harmless because
+ * these hooks make each shipyard step a no-op. The common mixin config has defaultRequire 0, so every
+ * injector here says require = 1: a renamed target must fail loudly at launch instead of silently
+ * putting real terrain generation for the shipyard at the front of the queue. All targets are HEAD
+ * injects on ChunkStatusTasks methods (javap-checked against 1.21.11), so another mod overwriting a
+ * body cannot make them miss.
+ */
 @Mixin(ChunkStatusTasks.class)
 public class MixinChunkStatus {
 
-    @Inject(method = {"generateBiomes", "generateNoise"}, at = @At("HEAD"), cancellable = true)
+    @Inject(method = {"generateBiomes", "generateNoise"}, at = @At("HEAD"), cancellable = true, require = 1)
     private static void vs$skipBiomeAndNoiseGeneration(
         final WorldGenContext worldGenContext, final ChunkStep chunkStep,
         final StaticCache2D<GenerationChunkHolder> staticCache2D, final ChunkAccess chunkAccess,
@@ -29,7 +40,7 @@ public class MixinChunkStatus {
         }
     }
 
-    @Inject(method = "generateStructureStarts", at = @At("HEAD"), cancellable = true)
+    @Inject(method = "generateStructureStarts", at = @At("HEAD"), cancellable = true, require = 1)
     private static void vs$skipStructureStarts(
         final WorldGenContext worldGenContext, final ChunkStep chunkStep,
         final StaticCache2D<GenerationChunkHolder> staticCache2D, final ChunkAccess chunkAccess,
@@ -51,7 +62,8 @@ public class MixinChunkStatus {
             "generateSpawn",
         },
         at = @At("HEAD"),
-        cancellable = true
+        cancellable = true,
+        require = 1
     )
     private static void vs$skipShipyardWorldgenStages(
         final WorldGenContext worldGenContext, final ChunkStep chunkStep,

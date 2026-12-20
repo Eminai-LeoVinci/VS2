@@ -1,11 +1,15 @@
 package org.valkyrienskies.mod.mixin.server.world;
 
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.IntFunction;
+import java.util.function.IntSupplier;
 import net.minecraft.server.level.ChunkHolder;
 import net.minecraft.server.level.ChunkMap;
 import net.minecraft.server.level.ChunkResult;
+import net.minecraft.server.level.ChunkTaskDispatcher;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
@@ -59,4 +63,40 @@ public class MixinChunkMapShipyard {
     // Suppressing propagated neighbor holders now causes acquireGeneration() to receive nulls and crash.
     // Keep the worldgen-stage skipping, but defer the propagated-holder optimization until it is ported to the
     // new generation pipeline.
+
+    /**
+     * VS-SHIPYARD-STALL (0.1.4): run shipyard chunk generation BEFORE world terrain (vanilla chunk system, no C2ME).
+     *
+     * <p>runGenerationTask queues a chunk's ChunkGenerationTask on the "worldgen" ChunkTaskDispatcher at the
+     * holder's queue level, and that queue always pops the LOWEST level first. A new ship's shipyard chunk sits at
+     * level 33 (its ticket) while every view-distance chunk has a level-31 player ticket, so its generation
+     * waited behind the whole terrain backlog while the server thread sat blocked in getChunk -- the 10-50 s
+     * assembly freeze. MixinChunkStatus already makes every shipyard worldgen step a no-op, so these tasks are
+     * tiny and finite and putting them first costs world terrain next to nothing.
+     *
+     * <p>Level 0 is the top bucket of ChunkTaskPriorityQueue (the light engine already uses it). The supplier is
+     * read once, at submit, and the task re-submits through this same call after every wait (disk read, light),
+     * so it stays at 0. ChunkTaskDispatcher.onLevelChange only re-sorts tasks it finds in the holder's OLD queue
+     * level bucket, so a later ticket-level change never pulls these back down. Only the task's queue priority
+     * changes: the real ticket level, load radius, FULL/BLOCK_TICKING status, ticking and saving are untouched.
+     * C2ME never calls runGenerationTask; its queue is handled by fabric MixinC2meSchedulingManager.
+     */
+    @WrapOperation(
+        method = "runGenerationTask",
+        at = @At(
+            value = "INVOKE",
+            target = "Lnet/minecraft/server/level/ChunkTaskDispatcher;submit(Ljava/lang/Runnable;JLjava/util/function/IntSupplier;)V"
+        ),
+        require = 1
+    )
+    private void vs$generateShipyardFirst(
+        final ChunkTaskDispatcher dispatcher, final Runnable task, final long chunkPos, final IntSupplier queueLevel,
+        final Operation<Void> original
+    ) {
+        if (VS2ChunkAllocator.INSTANCE.isChunkInShipyardCompanion(ChunkPos.getX(chunkPos), ChunkPos.getZ(chunkPos))) {
+            original.call(dispatcher, task, chunkPos, (IntSupplier) () -> 0);
+            return;
+        }
+        original.call(dispatcher, task, chunkPos, queueLevel);
+    }
 }

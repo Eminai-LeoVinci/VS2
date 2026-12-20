@@ -3,6 +3,7 @@ package org.valkyrienskies.mod.fabric.mixin;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import net.fabricmc.loader.api.FabricLoader;
 import org.objectweb.asm.tree.ClassNode;
 import org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin;
 import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
@@ -48,6 +49,13 @@ public class ValkyrienSkiesFabricMixinPlugin implements IMixinConfigPlugin {
     public boolean shouldApplyMixin(final String s, final String mixinClassName) {
         if (mixinClassName.contains("org.valkyrienskies.mod.fabric.mixin.compat.old_create")) {
             return LoadedMods.getOldCreate();
+        }
+
+        // VS-SHIPYARD-STALL (0.1.4): C2ME scheduler priority hook. Checked by mod id, NOT with a classExists probe:
+        // that would load the target class itself while mixin configs are still being prepared, before this mixin
+        // is registered against it.
+        if (mixinClassName.contains("org.valkyrienskies.mod.fabric.mixin.compat.c2me")) {
+            return FabricLoader.getInstance().isModLoaded("c2me-base");
         }
 
         final String probeClass = COMPAT_MIXIN_PROBES.get(mixinClassName);

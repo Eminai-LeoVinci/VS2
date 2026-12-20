@@ -44,6 +44,25 @@ object VSTicketType {
     )
 
     /**
+     * VS-SHIPYARD-STALL (0.1.4): short-lived ticket that [org.valkyrienskies.mod.common.assembly.ShipAssembler]
+     * puts on a new ship's destination shipyard chunks (plus a one-chunk ring) BEFORE it places the blocks.
+     *
+     * All the chunks then start loading together instead of one blocking `getChunk` per chunk inside
+     * `StructureTemplate.placeInWorld`, and they stay loaded through the post-assembly wait until vs-core's own
+     * [SHIP_CHUNK] / [SHIP_ACTIVE_VOXEL] tickets take over.
+     *
+     * Same flags and radius 0 (level 33) as [SHIP_CHUNK], so a chunk held only by this ticket behaves exactly like a
+     * ship chunk (MixinChunkHolder's level-33 BLOCK_TICKING promotion still applies). Its own type, so it never
+     * dedupes with ChunkManagement's watch-driven SHIP_CHUNK add/remove. The 200-tick timeout only counts down once
+     * the chunk is loaded (TicketStorage.canTicketExpire), so it can't lapse mid-load, and a failed assembly can't
+     * leak it. Not persisted.
+     */
+    @JvmField
+    val SHIP_ASSEMBLY: TicketType = TicketType.register(
+        "vs_ship_assembly", 200L, TicketType.FLAG_LOADING or TicketType.FLAG_SIMULATION
+    )
+
+    /**
      * Forces this object's class-init so [SHIP_CHUNK] is registered.
      *
      * 1.21.11: TicketType.register writes to BuiltInRegistries.TICKET_TYPE, which freezes

@@ -1,8 +1,6 @@
 package org.valkyrienskies.mod.mixin.world.level.lighting;
 
-import net.minecraft.server.level.ChunkLevel;
 import net.minecraft.server.level.ChunkMap;
-import net.minecraft.server.level.FullChunkStatus;
 import net.minecraft.server.level.ThreadedLevelLightEngine;
 import net.minecraft.world.level.ChunkPos;
 import org.spongepowered.asm.mixin.Final;
@@ -22,13 +20,21 @@ import java.util.function.IntSupplier;
  * For shipyard chunks without a proper ChunkHolder, this returns MAX_LEVEL+1 priority,
  * causing light tasks to sit at the bottom of the queue and never get processed.
  *
- * This mixin intercepts the getChunkQueueLevel call in addTask and returns FULL chunk
- * priority (level 33) for shipyard positions, ensuring light updates are processed.
+ * This mixin intercepts the getChunkQueueLevel call in addTask and returns the top priority
+ * (level 0) for shipyard positions, ensuring light updates are processed.
+ *
+ * VS-SHIPYARD-STALL (0.1.4): this used to return FULL chunk priority (level 33). The light queue,
+ * like the worldgen queue, pops the lowest level first, and freshly generated view-distance terrain
+ * queues its light at level 31 -- so a new ship's LIGHT step (initializeLight / lightChunk, both
+ * through addTask) could wait behind world light while the server thread sat blocked in getChunk
+ * during assembly. Shipyard light work is small and finite, so it now goes first. Only the queue
+ * order changes; lightChunk still runs for shipyard chunks exactly as before.
  */
 @Mixin(ThreadedLevelLightEngine.class)
 public abstract class MixinThreadedLevelLightEngine {
 
-    private static final int VS$FULL_CHUNK_LEVEL = ChunkLevel.byStatus(FullChunkStatus.FULL);
+    /** VS-SHIPYARD-STALL (0.1.4): top bucket of ChunkTaskPriorityQueue (was ChunkLevel.byStatus(FULL) = 33). */
+    private static final int VS$SHIPYARD_LIGHT_PRIORITY = 0;
 
     /**
      * Redirect the chunkMap.getChunkQueueLevel() call inside addTask(int,int,TaskType,Runnable)
@@ -43,7 +49,7 @@ public abstract class MixinThreadedLevelLightEngine {
         int x = ChunkPos.getX(chunkPosLong);
         int z = ChunkPos.getZ(chunkPosLong);
         if (VS2ChunkAllocator.INSTANCE.isChunkInShipyardCompanion(x, z)) {
-            return () -> VS$FULL_CHUNK_LEVEL;
+            return () -> VS$SHIPYARD_LIGHT_PRIORITY;
         }
         return ((org.valkyrienskies.mod.mixin.accessors.server.level.ChunkMapAccessor) instance)
             .callGetChunkQueueLevel(chunkPosLong);
