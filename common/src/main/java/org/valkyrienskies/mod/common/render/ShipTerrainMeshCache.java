@@ -144,7 +144,8 @@ public final class ShipTerrainMeshCache {
     private static final int RETRY_BACKOFF_MAX = 64;
 
     // Constant writeTransform args (match vanilla RenderType.draw): no colour modulation, no model
-    // offset, identity texture matrix. Never mutated -- writeTransform only reads them.
+    // offset, identity texture matrix. Never mutated -- writeTransform only reads them. (The vanilla-pipeline
+    // main pass passes a per-section fog offset as the model offset instead: VS-SHIP-FOG, see drawItems.)
     private static final Vector4f WHITE = new Vector4f(1.0f, 1.0f, 1.0f, 1.0f);
     private static final Vector3f NO_MODEL_OFFSET = new Vector3f();
     private static final Matrix4f IDENTITY_TEX = new Matrix4f();
@@ -334,9 +335,12 @@ public final class ShipTerrainMeshCache {
      * queue can be drawn into both passes. Each pass draws only the items visible to IT
      * ({@code cameraVisible} / {@code shadowVisible}) -- previously both passes drew the whole queue, so
      * the main pass paid for every behind-camera (shadow-only) section.
+     * <p>{@code fogOffset} (VS-SHIP-FOG, 0.1.4): the section origin minus the camera, both in ship space
+     * (ship units, worked out in doubles), set only for sections queued for the vanilla pipeline (no
+     * shaderpack), else null. See {@link #drawItems}.
      */
     private record GpuDrawItem(Matrix4f shipPose, List<GpuMesh> meshes,
-        boolean cameraVisible, boolean shadowVisible, long shipId) {
+        boolean cameraVisible, boolean shadowVisible, long shipId, Vector3f fogOffset) {
     }
 
     private static final TextureAtlasSprite[] NO_SPRITES = new TextureAtlasSprite[0];
@@ -626,6 +630,10 @@ public final class ShipTerrainMeshCache {
                 final boolean shipOccluded = occludedShipIds != null && occludedShipIds.contains(ship.getId());
                 final ShipTransform renderTransform = ship.getRenderTransform();
                 final Matrix4dc shipToWorld = renderTransform.getShipToWorld();
+                // VS-SHIP-FOG (0.1.4): the camera seen in ship space, once per ship, for the vanilla-pipeline
+                // GPU draw's fog (see drawItems). Not needed under a shaderpack, which keeps the old transform.
+                final Vector3d camInShip = frameIrisGpu ? null
+                    : renderTransform.getWorldToShip().transformPosition(camX, camY, camZ, new Vector3d());
                 ship.getActiveChunksSet().forEach((chunkX, chunkZ) -> {
                     final LevelChunk chunk = level.getChunk(chunkX, chunkZ);
                     final LevelChunkSection[] arr = chunk.getSections();
@@ -758,18 +766,24 @@ public final class ShipTerrainMeshCache {
                         // Solid/cutout: queue a GPU draw with this section's RAW ship pose. Copy it (scratchPose
                         // is mutated next section); the camera/shadow model-view is composed per pass at flush.
                         if (queueGpu) {
+                            // VS-SHIP-FOG (0.1.4): section origin minus the camera, in ship space. The doubles
+                            // subtract first (shipyard coordinates are large), so the float keeps full precision.
+                            final Vector3f fogOffset = camInShip == null ? null : new Vector3f(
+                                (float) (chunkX * 16.0 - camInShip.x),
+                                (float) (sectionY * 16.0 - camInShip.y),
+                                (float) (chunkZ * 16.0 - camInShip.z));
                             gpuDrawQueue.add(new GpuDrawItem(new Matrix4f(pose.pose()), cached.gpuMeshes,
-                                camVisible, shadowVisible, ship.getId()));
+                                camVisible, shadowVisible, ship.getId(), fogOffset));
                         }
                         // Translucent on the shaderpack route: main pass only (camera-visible), drawn after the
                         // world's water from flushDeferredTranslucentGpu.
                         if (queueTranslucentGpu) {
                             gpuTranslucentQueue.add(new GpuDrawItem(new Matrix4f(pose.pose()),
-                                cached.gpuTranslucent, true, false, ship.getId()));
+                                cached.gpuTranslucent, true, false, ship.getId(), null));
                         }
                         if (queueOverlayGpu) {
                             gpuOverlayQueue.add(new GpuDrawItem(new Matrix4f(pose.pose()),
-                                cached.gpuOverlay, true, false, ship.getId()));
+                                cached.gpuOverlay, true, false, ship.getId(), null));
                         }
                     }
                 });
@@ -1015,12 +1029,33 @@ public final class ShipTerrainMeshCache {
         // separate writeTransform calls do NOT work here -- when the UBO hits its capacity mid-batch it
         // reallocates, so any slice handed out before that point references a freed buffer, which
         // transformed whole sections off-screen and made the ship vanish.
+        //
+        // VS-SHIP-FOG (0.1.4), vanilla pipeline only: vanilla core/block.vsh (SOLID_BLOCK, CUTOUT_BLOCK and
+        // TRIPWIRE_BLOCK, the pipelines these meshes draw through without a shaderpack) takes the fog distance
+        // from pos = Position + ModelOffset, BEFORE the model-view. Drawn as camera x shipPose with no model
+        // offset, pos was the SECTION-LOCAL vertex, so a hull fogged by its distance from each section's corner
+        // (0 to 28 blocks) wherever the camera was: barely at all, while her block entities (cannon barrels),
+        // mobs and the world around her fogged by the true camera distance. Under water a sinking ship's
+        // barrels went flat water-blue next to a crisp hull, and hulls never faded at the render distance or
+        // under Blindness/Darkness. Now the model-view is camera x (the pose's rotation and scale only) and
+        // ModelOffset is the section origin minus the camera in ship space: shipPose = T(-cam) * shipToWorld *
+        // T(origin) = RS * T(origin - camInShip), so gl_Position is the same as before and pos becomes the
+        // camera-to-vertex offset in ship axes, i.e. the true camera distance (in ship units; cylindrical fog
+        // uses the ship's own axes, a tiny difference on a heeled ship). Under a shaderpack (Iris pipelines)
+        // and in the shadow pass the old transform stays: packs take fog from their own eye-space position, and
+        // some read the raw pre-model-view position for world-position effects, which a new origin would shift.
+        final boolean cameraFog = !shadow && !frameIrisGpu;
         final DynamicUniforms.Transform[] transforms = new DynamicUniforms.Transform[n];
         int maxIndexCount = 0;
         for (int i = 0; i < n; i++) {
             final GpuDrawItem item = items.get(i);
-            final Matrix4f modelView = new Matrix4f(baseModelView).mul(item.shipPose());
-            transforms[i] = new DynamicUniforms.Transform(modelView, WHITE, NO_MODEL_OFFSET, IDENTITY_TEX);
+            if (cameraFog && item.fogOffset() != null) {
+                final Matrix4f modelView = rotationOf(item.shipPose()).mulLocal(baseModelView);
+                transforms[i] = new DynamicUniforms.Transform(modelView, WHITE, item.fogOffset(), IDENTITY_TEX);
+            } else {
+                final Matrix4f modelView = new Matrix4f(baseModelView).mul(item.shipPose());
+                transforms[i] = new DynamicUniforms.Transform(modelView, WHITE, NO_MODEL_OFFSET, IDENTITY_TEX);
+            }
             for (final GpuMesh gm : item.meshes()) {
                 if (gm.indexCount > maxIndexCount) {
                     maxIndexCount = gm.indexCount;
