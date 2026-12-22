@@ -45,7 +45,8 @@ import org.valkyrienskies.core.api.ships.ClientShip;
  *     MixinSodiumWorldRendererShipOrder). Voxy only draws LOD where the depth buffer is still empty, so a
  *     hull drawn before it was never covered by a nearer LOD hill -- and its pixels read back here as open
  *     sky (Voxy's Iris pipeline resets its depth to 1.0 under every already-drawn pixel), so a ship that was
- *     visible once was never hidden again.</li>
+ *     visible once was never hidden again. (0.1.5: under water with a shaderpack ships draw before Voxy again,
+ *     and this cull stands down there -- see {@link #setShipsDrawnBeforeVoxy}.)</li>
  * </ul>
  *
  * <p>NO COMPILE DEPENDENCY ON VOXY: everything is reflection, resolved by name at runtime and
@@ -218,6 +219,20 @@ public final class VoxyOcclusion {
         }
     }
 
+    // VS-VOXY-ORDER (0.1.5): true while ship opaque terrain is drawn BEFORE Voxy's LOD pass (camera under water,
+    // shaderpack on).
+    private static boolean shipsBeforeVoxy = false;
+
+    /**
+     * VS-VOXY-ORDER (0.1.5): set by the fabric MixinRenderSectionManager each drawChunkLayer call it decides the
+     * ship draw order in -- true when a shaderpack is on and the camera is under water, so ships draw before Voxy,
+     * false when they are held back until after it. While true, {@link #isShipOccluded} stands down (ship terrain
+     * and block entities alike).
+     */
+    public static void setShipsDrawnBeforeVoxy(final boolean before) {
+        shipsBeforeVoxy = before;
+    }
+
     /**
      * Whether [ship] should be skipped this frame because it is fully hidden behind Voxy LOD terrain.
      * Cheap cached front-end over {@link #isOccludedByLod}: the real verdict (a synchronous GPU depth
@@ -233,6 +248,12 @@ public final class VoxyOcclusion {
         // Per-pixel LOD occlusion is live: ships draw and depth-test against the merged LOD depth, so a partly
         // hidden ship is clipped where the LOD covers it instead of being culled whole.
         if (VoxyPerPixel.isReplacingCull()) {
+            return false;
+        }
+        // VS-VOXY-ORDER (0.1.5): camera under water, ships drawn BEFORE Voxy this frame. Voxy then holds no LOD
+        // under a ship's pixels (its depth there is 1.0, or 0.0 for a pack that skips Voxy's depth fix), so a
+        // verdict read from it would mean nothing -- or, at 0.0, hide a ship that is in plain view.
+        if (shipsBeforeVoxy) {
             return false;
         }
         // VANILLA STAND-DOWN (ported 1.21.11 fix): without a shaderpack this cull must not run. Voxy's

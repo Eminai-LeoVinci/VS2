@@ -10,7 +10,13 @@ import net.caffeinemc.mods.sodium.client.render.chunk.RenderSectionManager;
 import net.caffeinemc.mods.sodium.client.render.chunk.terrain.DefaultTerrainRenderPasses;
 import net.caffeinemc.mods.sodium.client.render.chunk.terrain.TerrainRenderPass;
 import net.caffeinemc.mods.sodium.client.render.viewport.CameraTransform;
+import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.core.BlockPos;
+import net.minecraft.tags.FluidTags;
+import net.minecraft.world.level.material.FluidState;
+import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
 import org.joml.Vector3d;
 import org.joml.Vector3dc;
@@ -51,6 +57,17 @@ public class MixinRenderSectionManager implements ShipOpaqueDrawOrderDuck {
     private double vs$deferredCamZ;
     @Unique
     private static boolean vs$loggedDeferral; // one-shot latest.log marker that the deferral is active
+    // VS-VOXY-ORDER (0.1.5): the camera-under-water answer for the current drawChunkLayer call (see
+    // vs$deferThisLayer). Worked out once, at the call's first ship SOLID/CUTOUT pass, so SOLID and CUTOUT always
+    // share it; vs_beginChunkLayer clears it for the next call.
+    @Unique
+    private boolean vs$orderDecided = false;
+    @Unique
+    private boolean vs$deferShips = true;
+    @Unique
+    private final BlockPos.MutableBlockPos vs$cameraBlock = new BlockPos.MutableBlockPos();
+    @Unique
+    private static boolean vs$loggedUnderwater; // one-shot latest.log marker that the under-water order was used
 
     @Inject(at = @At(value = "INVOKE", target = "Lnet/caffeinemc/mods/sodium/client/gl/device/CommandList;flush()V"),
         method = "renderLayer")
@@ -67,9 +84,11 @@ public class MixinRenderSectionManager implements ShipOpaqueDrawOrderDuck {
         // the ship opaque passes back and draw them at the END of the call (MixinSodiumWorldRendererShipOrder),
         // after Voxy: without shaders they then depth-test per-pixel against the LOD depth Voxy blits into the
         // main framebuffer; with shaders VoxyPerPixel merges Voxy's LOD depth into the shader depth buffer first.
+        // VS-VOXY-ORDER (0.1.5): except under a shaderpack while the camera is under water -- see vs$deferThisLayer.
         if (this.vs$inChunkLayer && this.vs$deferredCount < this.vs$deferredPasses.length
             && (pass == DefaultTerrainRenderPasses.SOLID || pass == DefaultTerrainRenderPasses.CUTOUT)
-            && VoxyOcclusion.isVoxyRendering(Minecraft.getInstance().levelRenderer)) {
+            && VoxyOcclusion.isVoxyRendering(Minecraft.getInstance().levelRenderer)
+            && this.vs$deferThisLayer()) {
             this.vs$deferredPasses[this.vs$deferredCount++] = pass;
             this.vs$deferredMatrices = matrices;
             this.vs$deferredCamX = camX;
@@ -130,9 +149,74 @@ public class MixinRenderSectionManager implements ShipOpaqueDrawOrderDuck {
         });
     }
 
+    /**
+     * VS-VOXY-ORDER (0.1.5): whether this drawChunkLayer call holds ship SOLID/CUTOUT back until after Voxy. True
+     * above water and without a shaderpack (unchanged); false under a shaderpack while the camera is under water,
+     * so ships draw in Sodium's normal order, BEFORE Voxy's LOD pass.
+     *
+     * <p>Why: Voxy fills every pixel the depth buffer still has empty. With ships held back, a hull's pixels are
+     * still empty when Voxy runs, so under a shaderpack Voxy first draws distant LOD there -- LOD water's surface
+     * included -- and the hull drawn after it overwrites only its own colour targets. Voxy's "this is water"
+     * material mark (SolasEclipse colortex7.a) stays under the hull, and the pack then lights those pixels as
+     * open water: a dived submarine's sun-facing outer walls showed the far sea-surface horizon, kelp outlines and
+     * bright spots at cave mouths. Drawn first, the hull covers its pixels before Voxy looks, so Voxy (its water
+     * included: the translucent LOD uses the same mask) never draws there. Under water the deferral buys nothing
+     * you can see -- distant LOD hills are fogged out there. (If a shader-mode sub fog is ever let reach past the
+     * render distance -- e.g. Armada's shader sub fog clarity sphere -- far ships behind LOD seabed would show
+     * through it again; re-check this trade then.)
+     *
+     * <p>Shaderpack only: the leak is the pack's material mark, which plain rendering has none of (there the hull,
+     * drawn after Voxy, simply paints over the LOD colour). And without shaders the deferral still matters under
+     * water: Armada's sub fog clarity sphere lets Voxy's LOD seabed show out past the render distance, and a far
+     * ship drawn before Voxy would never be covered by a nearer LOD hill (the whole-ship cull is off without
+     * shaders).
+     *
+     * <p>With ships drawn first, nothing is deferred, so VoxyPerPixel's merge does not run and Voxy's own depth holds
+     * no LOD under the hull's pixels; the whole-ship cull is told to stand down for the frame (it would be reading
+     * nothing useful) -- see {@link VoxyOcclusion#setShipsDrawnBeforeVoxy}.
+     */
+    @Unique
+    private boolean vs$deferThisLayer() {
+        if (!this.vs$orderDecided) {
+            this.vs$orderDecided = true;
+            this.vs$deferShips = !(VoxyOcclusion.shadersActive() && this.vs$cameraInWorldWater());
+            VoxyOcclusion.setShipsDrawnBeforeVoxy(!this.vs$deferShips);
+            if (!this.vs$deferShips && !vs$loggedUnderwater) {
+                vs$loggedUnderwater = true;
+                LogUtils.getLogger().info("[vs voxy-order] camera under water, shaderpack on -> ships drawn "
+                    + "before Voxy");
+            }
+        }
+        return this.vs$deferShips;
+    }
+
+    /**
+     * VS-VOXY-ORDER (0.1.5): is the camera inside world water? Read from the WORLD block at the camera, not from
+     * {@code Camera.getFluidInCamera()}: Armada reports "no fluid" there while the camera is in a submarine's dry
+     * air, but ships live in the shipyard, so the world block where the camera is stays sea water. Same height
+     * test as vanilla's camera (below the water's surface in that block).
+     */
+    @Unique
+    private boolean vs$cameraInWorldWater() {
+        final Minecraft mc = Minecraft.getInstance();
+        final ClientLevel level = mc.level;
+        if (level == null || mc.gameRenderer == null) {
+            return false;
+        }
+        final Camera camera = mc.gameRenderer.getMainCamera();
+        if (camera == null || !camera.isInitialized()) {
+            return false;
+        }
+        final Vec3 pos = camera.getPosition();
+        final BlockPos.MutableBlockPos block = this.vs$cameraBlock.set(pos.x, pos.y, pos.z);
+        final FluidState fluid = level.getFluidState(block);
+        return fluid.is(FluidTags.WATER) && pos.y < block.getY() + fluid.getHeight(level, block);
+    }
+
     @Override
     public void vs_beginChunkLayer() {
         this.vs$inChunkLayer = true;
+        this.vs$orderDecided = false; // VS-VOXY-ORDER (0.1.5): the under-water answer is per drawChunkLayer call
         this.vs$clearDeferred(); // drop anything a previous call left behind (it never reached its TAIL)
     }
 
