@@ -121,13 +121,17 @@ public final class VoxyPerPixel {
         """;
 
     // Merge: write Voxy LOD depth (remapped to MC's projection) into the gbuffer, kept where nearer.
+    // A pixel at 0.0 holds no LOD either. Voxy stamps 0.0 (its near plane) wherever the gbuffer already had depth when
+    // it drew: loaded terrain, and a hull drawn before it. Only its shaderpack pipeline clears that again, so under a
+    // pack without a voxy.json the stamp is still there, and taken for LOD it is a wall at that near plane (8 or 16
+    // blocks) that hides every entity and block entity farther away. Voxy's own depth blit skips 0.0 and 1.0 alike.
     private static final String MERGE_FRAG = """
         #version 330 core
         uniform sampler2D uVoxy;
         uniform float uSky, uPm22, uPm32, uVm22, uVm32;
         void main() {
             float dv = texelFetch(uVoxy, ivec2(gl_FragCoord.xy), 0).r;
-            if (dv >= uSky) discard;
+            if (dv >= uSky || dv <= 0.0) discard;
             float ndcV = dv * 2.0 - 1.0;
             float viewZ = -uPm32 / (ndcV + uPm22);
             float ndcM = -uVm22 - uVm32 / viewZ;
@@ -144,7 +148,7 @@ public final class VoxyPerPixel {
             ivec2 p = ivec2(gl_FragCoord.xy);
             float cur = texelFetch(uCur, p, 0).r;
             float dv = texelFetch(uVoxy, p, 0).r;
-            if (dv >= uSky) { gl_FragDepth = cur; return; }
+            if (dv >= uSky || dv <= 0.0) { gl_FragDepth = cur; return; }
             float sav = texelFetch(uSaved, p, 0).r;
             float ndcV = dv * 2.0 - 1.0;
             float viewZ = -uPm32 / (ndcV + uPm22);

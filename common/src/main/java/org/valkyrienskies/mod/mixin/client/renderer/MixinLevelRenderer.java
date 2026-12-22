@@ -35,6 +35,7 @@ import net.minecraft.client.renderer.blockentity.state.BlockEntityRenderState;
 import net.minecraft.client.renderer.state.CameraRenderState;
 import net.minecraft.client.renderer.state.LevelRenderState;
 import net.minecraft.core.BlockPos;
+import net.minecraft.tags.FluidTags;
 import net.minecraft.util.RandomSource;
 import net.minecraft.util.profiling.ProfilerFiller;
 import net.minecraft.world.level.block.RenderShape;
@@ -44,6 +45,7 @@ import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.material.FluidState;
+import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4dc;
 import org.joml.Matrix4f;
 import org.joml.Vector4f;
@@ -62,12 +64,14 @@ import org.valkyrienskies.mod.common.VSClientGameUtils;
 import org.valkyrienskies.mod.common.VSGameUtilsKt;
 import org.valkyrienskies.mod.common.util.VectorConversionsMCKt;
 import org.valkyrienskies.mod.common.assembly.SeamlessChunksManager;
+import org.valkyrienskies.mod.common.render.ShipTerrainIrisPipeline;
 import org.valkyrienskies.mod.common.render.ShipTerrainMeshCache;
 import org.valkyrienskies.mod.compat.voxy.VoxyOcclusion;
 import org.valkyrienskies.mod.compat.voxy.VoxyPerPixel;
+import org.valkyrienskies.mod.mixinducks.client.render.LevelRendererShipOrderDuck;
 
 @Mixin(LevelRenderer.class)
-public abstract class MixinLevelRenderer {
+public abstract class MixinLevelRenderer implements LevelRendererShipOrderDuck {
     @Shadow
     @Final
     private SectionOcclusionGraph sectionOcclusionGraph;
@@ -145,6 +149,19 @@ public abstract class MixinLevelRenderer {
     @Unique
     private Frustum valkyrienskies$mainPassFrustum = null;
 
+    // VS-VOXY-ORDER (0.1.5), see vs$drawShipsBeforeWorldTerrain. The render state of this frame's main pass: set
+    // with the frustum in addMainPass, taken (and set back to null) by the first OPAQUE group after it. Null
+    // therefore also means "not the main pass": Iris draws its shadow pass, OPAQUE group included, before addMainPass.
+    @Unique
+    private LevelRenderState vs$mainPassState = null;
+    // This frame's ship terrain was built and drawn before the world's: submitBlockEntities must not build it again.
+    @Unique
+    private boolean vs$shipsDrawnEarly = false;
+    @Unique
+    private final BlockPos.MutableBlockPos vs$cameraBlock = new BlockPos.MutableBlockPos();
+    @Unique
+    private boolean vs$loggedUnderwaterOrder = false; // one-shot latest.log marker that the under-water order was used
+
     // Throttle for the costly full section-occlusion rebuild we trigger while a mounted ship turns:
     // coalesce it to at most once every few frames instead of (often) every frame during rotation.
     @Unique
@@ -176,6 +193,8 @@ public abstract class MixinLevelRenderer {
         // Ship visibility is re-established during this frame's ship render, before the Voxy per-pixel
         // merge at renderAllFeatures HEAD consumes it.
         VoxyPerPixel.beginFrame();
+        this.vs$mainPassState = null;
+        this.vs$shipsDrawnEarly = false;
         final ShipTransform shipMountedRenderTransform = ((IVSCamera) camera).getShipMountedRenderTransform();
         if (valkyrienskies$prevShipMountedToTransform != shipMountedRenderTransform) {
             if (valkyrienskies$prevShipMountedToTransform != null && shipMountedRenderTransform != null) {
@@ -234,6 +253,77 @@ public abstract class MixinLevelRenderer {
         final boolean bl, final LevelRenderState levelRenderState, final DeltaTracker deltaTracker,
         final ProfilerFiller profilerFiller, final CallbackInfo ci) {
         this.valkyrienskies$mainPassFrustum = frustum;
+        this.vs$mainPassState = levelRenderState;
+    }
+
+    /**
+     * VS-VOXY-ORDER (0.1.5): under a shaderpack, while the camera is under water, build this frame's ship terrain and
+     * draw its opaque part here, before the world's OPAQUE group and so before Voxy, which draws its LOD at the end
+     * of that group. Otherwise do nothing: ships then draw with the features, after Voxy, as before.
+     *
+     * <p>Why: Voxy fills every pixel the depth buffer still has empty. A hull drawn after it finds distant LOD
+     * already there, LOD water's surface included, and overwrites only its own colour targets. Voxy's "this is
+     * water" material mark (SolasEclipse colortex7.a) stays under the hull, and the pack then lights those pixels
+     * as open water: on 1.21.1 a dived submarine's outer walls showed the far sea horizon and kelp outlines. Drawn
+     * first, the hull covers its pixels before Voxy looks, so Voxy (its water included: the translucent LOD uses the
+     * same mask) never draws there. The price is that a nearer LOD hill no longer hides a hull. That only concerns
+     * ships beyond the loaded chunks, and in open water those are lost in the water fog. It shows where the camera is
+     * below the waterline and yet sees out through air: from a boat's dry hold or the lower deck of a surfaced
+     * submarine, a far ship behind an LOD island is drawn over the island until the camera is above the waterline. The
+     * same holds on 1.21.1.
+     *
+     * <p>Shaderpack only: plain rendering has no material mark to leave behind, and Armada's kelp pass without a
+     * shaderpack counts on ships drawing after the OPAQUE group.
+     *
+     * <p>The draw reaches the pack here just as it does at renderAllFeatures TAIL. Iris picks the framebuffer from
+     * the program at each render pass's first draw, not from where the call sits in the frame, and from the start of
+     * renderLevel until the translucents begin it is the same one the world's terrain draws into (read in Iris
+     * 1.10.8). All its clears are done by now, and the camera model-view is already on the stack.
+     *
+     * <p>Block entities and entities on ships keep their place after Voxy, and VoxyPerPixel still merges the LOD
+     * depth for them. If the early draw cannot run or fails, vs$shipsDrawnEarly stays false and the ship is built in
+     * submitBlockEntities like on any other frame.
+     */
+    @Override
+    public void vs$drawShipsBeforeWorldTerrain() {
+        final LevelRenderState state = this.vs$mainPassState;
+        this.vs$mainPassState = null;
+        final ClientLevel clientLevel = this.level;
+        if (state == null || clientLevel == null || ShipTerrainIrisPipeline.isShadowPass()) {
+            return;
+        }
+        final CameraRenderState camera = state.cameraRenderState;
+        final ShipTerrainMeshCache cache = ShipTerrainMeshCache.INSTANCE;
+        if (!cache.canDrawBeforeVoxy() || !vs$cameraInWorldWater(clientLevel, camera)) {
+            return;
+        }
+        // No LOD-occluded ships to leave out: Voxy has not drawn yet, and that cull stands down this frame.
+        cache.renderAll(clientLevel, this.minecraft.getBlockRenderer(), this.vs$shipRenderRandom,
+            this.renderBuffers.bufferSource(), this.valkyrienskies$mainPassFrustum,
+            it.unimi.dsi.fastutil.longs.LongSets.EMPTY_SET, camera.pos.x, camera.pos.y, camera.pos.z);
+        this.vs$shipsDrawnEarly = cache.flushBeforeVoxy();
+        if (this.vs$shipsDrawnEarly && !this.vs$loggedUnderwaterOrder) {
+            this.vs$loggedUnderwaterOrder = true;
+            org.slf4j.LoggerFactory.getLogger("valkyrienskies")
+                .info("[vs voxy-order] camera under water, shaderpack on -> ships drawn before Voxy");
+        }
+    }
+
+    /**
+     * VS-VOXY-ORDER (0.1.5): is the camera inside world water? Read from the WORLD block at the camera, not from
+     * {@code Camera.getFluidInCamera()}: Armada reports "no fluid" there while the camera is in a submarine's dry
+     * air, but ships live in the shipyard, so the world block where the camera is stays sea water. Same height
+     * test as vanilla's camera (below the water's surface in that block).
+     */
+    @Unique
+    private boolean vs$cameraInWorldWater(final ClientLevel clientLevel, final CameraRenderState camera) {
+        if (!camera.initialized) {
+            return false;
+        }
+        final Vec3 pos = camera.pos;
+        final BlockPos.MutableBlockPos block = this.vs$cameraBlock.set(pos.x, pos.y, pos.z);
+        final FluidState fluid = clientLevel.getFluidState(block);
+        return fluid.is(FluidTags.WATER) && pos.y < block.getY() + fluid.getHeight(clientLevel, block);
     }
 
     // NOTE (1.21.11): ship terrain is NOT drawn in a dedicated frame-graph pass. A "vs_ships"
@@ -361,8 +451,12 @@ public abstract class MixinLevelRenderer {
             // pop-in latency of a few frames is imperceptible; the stall every frame was not. Intervals
             // are staggered by ship id so a fleet doesn't re-read on the same frame. The cull only runs
             // without shaders (per-pixel replaces it under Iris), so no shadow pass consumes these.
+            //
+            // VS-VOXY-ORDER (0.1.5): it also stands down on a frame whose ships were drawn before Voxy. Voxy then
+            // holds no LOD under a ship's pixels (its depth there is 1.0, or 0.0 for a pack that skips Voxy's depth
+            // fix), so a verdict read from it would mean nothing, or hide a ship that is in plain view.
             final it.unimi.dsi.fastutil.longs.LongSet vsLodOccluded;
-            if (VoxyOcclusion.isPresent() && !VoxyPerPixel.isReplacingCull()) {
+            if (VoxyOcclusion.isPresent() && !VoxyPerPixel.isReplacingCull() && !this.vs$shipsDrawnEarly) {
                 vs$lodFrameCounter++;
                 final it.unimi.dsi.fastutil.longs.LongOpenHashSet occ =
                     new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
@@ -466,6 +560,10 @@ public abstract class MixinLevelRenderer {
             // MC's normal geometry path that Iris's gbuffers handle -- NOT Sodium's terrain
             // render-lists, so the see-through holes can't return. Do NOT call endBatch(); the
             // immediate path is flushed by vanilla's following renderAllFeatures()/endBatch().
+            // VS-VOXY-ORDER (0.1.5): nothing left to do here when vs$drawShipsBeforeWorldTerrain drew them already.
+            if (this.vs$shipsDrawnEarly) {
+                return;
+            }
             final BlockRenderDispatcher dispatcher = this.minecraft.getBlockRenderer();
             final RandomSource random = this.vs$shipRenderRandom;
             final MultiBufferSource.BufferSource bufferSource = this.renderBuffers.bufferSource();

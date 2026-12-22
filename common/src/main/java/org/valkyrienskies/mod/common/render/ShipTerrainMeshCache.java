@@ -78,6 +78,7 @@ import org.valkyrienskies.mod.common.config.VSGameConfig;
 import org.valkyrienskies.mod.common.VSGameUtilsKt;
 import org.valkyrienskies.mod.common.util.VectorConversionsMCKt;
 import org.valkyrienskies.mod.compat.SodiumCompat;
+import org.valkyrienskies.mod.compat.voxy.VoxyOcclusion;
 import org.valkyrienskies.mod.compat.voxy.VoxyPerPixel;
 import org.valkyrienskies.mod.mixin.accessors.client.render.FrustumInvoker;
 import org.valkyrienskies.mod.mixin.accessors.client.render.RenderTypeAccessor;
@@ -152,6 +153,9 @@ public final class ShipTerrainMeshCache {
     private static final Supplier<String> GPU_BUFFER_LABEL = () -> "vs-ship-section";
     private static final Supplier<String> GPU_PASS_LABEL = () -> "vs_ship_terrain_gpu";
     private static final Supplier<String> GPU_TRANSLUCENT_PASS_LABEL = () -> "vs_ship_terrain_gpu_translucent";
+    // VS-VOXY-ORDER (0.1.5): the off switch. -Dvalkyrienskies.shipsBeforeVoxy=false keeps ships after Voxy everywhere.
+    private static final boolean SHIPS_BEFORE_VOXY =
+        !"false".equalsIgnoreCase(System.getProperty("valkyrienskies.shipsBeforeVoxy"));
 
     // The persistent-GPU-buffer path: bake each section's solid/cutout geometry once into a GPU buffer
     // and redraw it with only a per-section transform changing, instead of re-emitting every vertex on
@@ -205,6 +209,8 @@ public final class ShipTerrainMeshCache {
     // renderAll, so it draws the previous frame's queue (a 1-frame shadow lag).
     private boolean flushedMain;
     private boolean flushedShadow;
+    // VS-VOXY-ORDER (0.1.5): the draw before Voxy failed once: ships stay after Voxy for the session (logged).
+    private boolean beforeVoxyBroken;
 
     // Ship translucent (glass, water) held back this frame for flushDeferredTranslucent -- the pose each
     // section was walked with plus its immediate-path meshes. Filled by renderAll with no shaderpack, drawn
@@ -870,11 +876,46 @@ public final class ShipTerrainMeshCache {
     }
 
     /**
+     * VS-VOXY-ORDER (0.1.5): whether ship terrain can be drawn before the world's this frame: a shaderpack on, Voxy
+     * not known to be missing, and the GPU path under that pack working. Without the GPU path the hull goes out with
+     * the features whatever the build order is, so the whole early build is left alone then.
+     */
+    public boolean canDrawBeforeVoxy() {
+        return SHIPS_BEFORE_VOXY && !beforeVoxyBroken && cacheCooldown == 0 && gpuPathCooldown == 0
+            && VoxyOcclusion.isPresent() && shadersActive() && ShipTerrainIrisPipeline.ready();
+    }
+
+    /**
+     * VS-VOXY-ORDER (0.1.5): draw this frame's queued hull now, before the world's OPAQUE terrain and Voxy's LOD.
+     * Called by MixinLevelRenderer right after the {@link #renderAll} it runs there. The TAIL flush then finds the
+     * queue drawn and does nothing; ship glass and water keep their slot after the world's water.
+     *
+     * <p>The remarks in this class that a draw before renderAllFeatures TAIL misses the shaderpack's framebuffer do not
+     * hold in Iris 1.10.8, where the program picks it: see MixinLevelRenderer.vs$drawShipsBeforeWorldTerrain.
+     *
+     * @return false when it did not work, because renderAll failed or this draw did: the caller then builds the ship
+     *         again at its usual place, which falls back to a path that works.
+     */
+    public boolean flushBeforeVoxy() {
+        if (cacheCooldown > 0 || !frameIrisGpu) {
+            return false;
+        }
+        flushDeferredGpuDraws();
+        if (gpuPathCooldown > 0) {
+            beforeVoxyBroken = true;
+            LOGGER.warn("[vs voxy-order] the ship draw before Voxy failed; ships draw after Voxy for this session");
+            return false;
+        }
+        return true;
+    }
+
+    /**
      * Flush this frame's queued ship-terrain GPU draws. Called from MixinFeatureRenderDispatcher at
      * {@code renderAllFeatures} TAIL (and, with no shaderpack, from {@link #flushDeferredGpuDrawsEarly}
-     * at HEAD). Drawing earlier (at submitBlockEntities time) lands on the wrong target under shaders. The hook fires in BOTH the main gbuffer pass and Iris's shadow pass; per-pass
-     * flags draw the queue at most once per pass, and the queue is retained until the next renderAll so both
-     * passes can use it. In the shadow pass the queue is only drawn when Ship Shadows is enabled + registered.
+     * at HEAD, and from {@link #flushBeforeVoxy} under water with one). The hook fires in BOTH the main gbuffer
+     * pass and Iris's shadow pass; per-pass flags draw the queue at most once per pass, and the queue is retained
+     * until the next renderAll so both passes can use it. In the shadow pass the queue is only drawn when Ship
+     * Shadows is enabled + registered.
      */
     public void flushDeferredGpuDraws() {
         if (gpuDrawQueue.isEmpty()) {

@@ -1,6 +1,7 @@
 package org.valkyrienskies.mod.mixin.client.renderer;
 
 import com.mojang.blaze3d.textures.GpuSampler;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.chunk.ChunkSectionLayerGroup;
 import net.minecraft.client.renderer.chunk.ChunkSectionsToRender;
 import org.spongepowered.asm.mixin.Mixin;
@@ -8,6 +9,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.valkyrienskies.mod.common.render.ShipTerrainMeshCache;
+import org.valkyrienskies.mod.mixinducks.client.render.LevelRendererShipOrderDuck;
 
 /**
  * Draw ship translucent terrain (glass, water) AFTER the world's translucent group, not before it.
@@ -28,9 +30,21 @@ import org.valkyrienskies.mod.common.render.ShipTerrainMeshCache;
  * -- which Sodium's early return never reaches (verified: that hook never fired). At HEAD both mixins
  * attach to the same first instruction and run in application order, so priority 900 puts this callback
  * ahead of Sodium's; the TRANSLUCENT group has already been drawn and returned by then either way.
+ *
+ * <p>VS-VOXY-ORDER (0.1.5): the HEAD of the OPAQUE group is the other end of the same method, used for the ship's
+ * opaque terrain while the camera is under water with a shaderpack on. Voxy draws its LOD inside that group, so
+ * ships have to be on screen before it starts. See MixinLevelRenderer.vs$drawShipsBeforeWorldTerrain.
  */
 @Mixin(value = ChunkSectionsToRender.class, priority = 900)
 public abstract class MixinChunkSectionsToRender {
+
+    @Inject(method = "renderGroup", at = @At("HEAD"), require = 1)
+    private void valkyrienskies$drawShipsBeforeWorldTerrain(final ChunkSectionLayerGroup group,
+        final GpuSampler sampler, final CallbackInfo ci) {
+        if (group == ChunkSectionLayerGroup.OPAQUE) {
+            ((LevelRendererShipOrderDuck) Minecraft.getInstance().levelRenderer).vs$drawShipsBeforeWorldTerrain();
+        }
+    }
 
     @Inject(method = "renderGroup", at = @At("HEAD"), require = 1)
     private void valkyrienskies$drawShipTranslucentAfterWorld(final ChunkSectionLayerGroup group,
